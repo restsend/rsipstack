@@ -40,6 +40,10 @@ pub struct WebSocketListenerConnectionInner {
     pub local_addr: SipAddr,
     pub external: Option<SipAddr>,
     pub is_secure: bool,
+    /// Optional per-listener cancel token, observed by `serve_listener` next
+    /// to the endpoint token (rolling handover closes public listeners
+    /// without killing the endpoint).
+    pub cancel_token: std::sync::OnceLock<CancellationToken>,
 }
 
 #[derive(Clone)]
@@ -69,10 +73,15 @@ impl WebSocketListenerConnection {
                 addr: addr.into(),
             }),
             is_secure,
+            cancel_token: std::sync::OnceLock::new(),
         };
         Ok(WebSocketListenerConnection {
             inner: Arc::new(inner),
         })
+    }
+
+    pub fn cancel_token(&self) -> Option<CancellationToken> {
+        self.inner.cancel_token.get().cloned()
     }
 
     pub async fn serve_listener(
@@ -96,10 +105,27 @@ impl WebSocketListenerConnection {
         let listener_local_addr = self.get_addr().clone();
 
         debug!(local = %self.inner.local_addr, "Starting WebSocket listener");
+        let own_cancel = self.inner.cancel_token.clone();
         crate::platform::spawn(async move {
             loop {
+                // Two cancel seams: the endpoint token AND this listener's
+                // own token (rolling handover closes public listeners without
+                // stopping the endpoint).
+                let accepted = tokio::select! {
+                    _ = async {
+                            if let Some(t) = own_cancel.get() {
+                                t.cancelled().await
+                            } else {
+                                std::future::pending::<()>().await
+                            }
+                        } => {
+                        debug!(local = %listener_local_addr, "WebSocket listener cancelled");
+                        break;
+                    }
+                    r = accept_or_cancelled(&listener, &transport_layer_inner.cancel_token) => r,
+                };
                 let (stream, remote_addr) =
-                    match accept_or_cancelled(&listener, &transport_layer_inner.cancel_token).await
+                    match accepted
                     {
                         Some(Ok((stream, remote_addr))) => (stream, remote_addr),
                         Some(Err(e)) => {

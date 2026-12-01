@@ -255,6 +255,9 @@ impl SipConnection {
             #[cfg(feature = "websocket")]
             #[cfg(all(feature = "platform-tokio", feature = "websocket"))]
             SipConnection::WebSocket(transport) => transport.cancel_token(),
+            #[cfg(feature = "websocket")]
+            #[cfg(all(feature = "platform-tokio", feature = "websocket"))]
+            SipConnection::WebSocketListener(transport) => transport.cancel_token(),
             // exhaustive in embassy builds; the catch-all only serves the
             // tokio-only variants above.
             #[cfg(feature = "platform-tokio")]
