@@ -124,19 +124,17 @@ impl WebSocketListenerConnection {
                     }
                     r = accept_or_cancelled(&listener, &transport_layer_inner.cancel_token) => r,
                 };
-                let (stream, remote_addr) =
-                    match accepted
-                    {
-                        Some(Ok((stream, remote_addr))) => (stream, remote_addr),
-                        Some(Err(e)) => {
-                            warn!(error = ?e, "Failed to accept WebSocket connection");
-                            continue;
-                        }
-                        None => {
-                            debug!(local = %listener_local_addr, "WebSocket listener cancelled");
-                            break;
-                        }
-                    };
+                let (stream, remote_addr) = match accepted {
+                    Some(Ok((stream, remote_addr))) => (stream, remote_addr),
+                    Some(Err(e)) => {
+                        warn!(error = ?e, "Failed to accept WebSocket connection");
+                        continue;
+                    }
+                    None => {
+                        debug!(local = %listener_local_addr, "WebSocket listener cancelled");
+                        break;
+                    }
+                };
                 if !transport_layer_inner.is_whitelisted(remote_addr.ip()).await {
                     debug!(remote = %remote_addr, "websocket connection rejected by whitelist");
                     continue;

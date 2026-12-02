@@ -509,8 +509,8 @@ async fn lifecycle_closed_receiver_does_not_prevent_remote_bye() -> crate::Resul
 }
 
 #[tokio::test]
-async fn test_dropped_confirmed_invite_sends_single_ack_then_bye_and_reacks_2xx() -> crate::Result<()>
-{
+async fn test_dropped_confirmed_invite_sends_single_ack_then_bye_and_reacks_2xx(
+) -> crate::Result<()> {
     let mut call = start(false, true).await?;
     assert!(
         call.dialog.state().is_confirmed(),
