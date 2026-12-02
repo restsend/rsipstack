@@ -1709,6 +1709,12 @@ impl DialogInner {
             .map_err(|_| self.invite_pending_error())
     }
 
+    pub(super) fn finish_initial_ack(&self) {
+        if let Some(ack) = self.initial_ack.lock().as_ref() {
+            ack.finish();
+        }
+    }
+
     /// Send the BYE that ends this dialog. RFC 3261 §15.1.1: the session ends
     /// once the BYE is handed to its transaction, and a 481, a 408 or no
     /// response ends the dialog. So whatever the transaction returns, the

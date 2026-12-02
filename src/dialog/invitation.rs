@@ -20,6 +20,7 @@ use crate::{
         key::{TransactionKey, TransactionRole},
         make_tag,
         transaction::Transaction,
+        TransactionState,
     },
     transport::SipAddr,
     Result,
@@ -294,16 +295,53 @@ impl Drop for DialogGuardForUnconfirmed {
                     bye_if_2xx(&client_dialog, final_response).await;
                 });
             }
-            // A completed invite task is NOT an abandoned invite: for
-            // `do_invite_async` the background task always ends right after
-            // the dialog confirms (the JoinHandle detaches), and the
-            // application owns the confirmed dialog from `Confirmed` on.
-            // Hanging it up here killed established calls whenever the
-            // dialog's registry entry was still reachable under the early
-            // (tag-less) key — e.g. a 200 OK without a To tag, whose
-            // confirmed key equals the early key. Unconfirmed branches above
-            // keep their CANCEL cleanup (those ARE abandonment).
-            DialogState::Confirmed(_, _) => {}
+            // Reaching `Confirmed` here with `self.dialog.is_some()` means
+            // `do_invite` / `do_invite_async` was dropped/aborted AFTER
+            // `establish_from_2xx` confirmed and registered the dialog, BEFORE
+            // `process_invite` returned ownership to the caller (e.g. while
+            // awaiting `send_ack()`). Normal completion clears `self.dialog`
+            // first and returns at the top of `drop()`.
+            //
+            // Remove the confirmed registry entry, finish the initial ACK if
+            // not sent yet (avoiding a duplicate ACK), let `drop(tx)` hand the
+            // cached ACK to `EndpointInner::finished_invite_acks` for any
+            // retransmitted 2xx, and send BYE.
+            DialogState::Confirmed(confirmed_id, _) => {
+                self.dialog_layer_inner.dialogs.remove(&confirmed_id);
+                let invite_tx = self.invite_tx.take();
+                debug!(
+                    %confirmed_id,
+                    "confirmed invite dropped before completion; finishing ACK + BYE"
+                );
+                let _handle = crate::platform::spawn(async move {
+                    if let Some(mut tx) = invite_tx {
+                        if tx.state == TransactionState::Accepted
+                            && !tx.last_ack_sent()
+                            && !tx.defer_success_ack
+                        {
+                            let conn = tx.last_response_connection();
+                            if let Err(e) = tx.send_ack(conn).await {
+                                warn!(
+                                    id = %confirmed_id,
+                                    error = %e,
+                                    "dropped confirmed invite ACK failed"
+                                );
+                            }
+                        }
+                        if tx.last_ack_sent() {
+                            client_dialog.inner.finish_initial_ack();
+                        }
+                        drop(tx);
+                    }
+                    if let Err(e) = client_dialog.hangup().await {
+                        warn!(
+                            id = %confirmed_id,
+                            error = %e,
+                            "dropped confirmed invite BYE failed"
+                        );
+                    }
+                });
+            }
             _ => {}
         }
     }

@@ -27,10 +27,10 @@ struct DelayedAck {
 #[async_trait]
 impl TargetLocator for DelayedAck {
     async fn locate(&self, uri: &Uri) -> crate::Result<SipAddr> {
-        if uri.auth.as_ref().is_some_and(|a| a.user == "answered")
-            && !self.delayed.swap(true, Ordering::SeqCst)
-        {
-            self.entered.cancel();
+        if uri.auth.as_ref().is_some_and(|a| a.user == "answered") {
+            if !self.delayed.swap(true, Ordering::SeqCst) {
+                self.entered.cancel();
+            }
             self.release.cancelled().await;
         }
         Ok(self.peer.clone())
@@ -505,5 +505,71 @@ async fn lifecycle_closed_receiver_does_not_prevent_remote_bye() -> crate::Resul
         .to_string();
     assert_eq!(remote_bye(&call, "peer", &local, 2).await, StatusCode::OK);
     assert!(call.dialog.state().is_terminated());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_dropped_confirmed_invite_sends_single_ack_then_bye_and_reacks_2xx() -> crate::Result<()>
+{
+    let mut call = start(false, true).await?;
+    assert!(
+        call.dialog.state().is_confirmed(),
+        "200 establishes the dialog before ACK completes"
+    );
+
+    // Abort the task running `do_invite()` while `send_ack()` is still blocked
+    // in `DelayedAck::locate`, simulating a `tokio::select!` cancellation.
+    call.join.abort();
+    let _ = (&mut call.join).await;
+
+    assert!(
+        call.layer.is_empty(),
+        "confirmed dialog must be removed from DialogLayer on abandoned drop"
+    );
+
+    // Release the delayed ACK locator; cleanup must finish the initial ACK
+    // once, then send BYE.
+    call.release.cancel();
+    let first_ack = request(&call.peer, Method::Ack).await;
+    let bye = request(&call.peer, Method::Bye).await;
+    let bye_ok = response(
+        &bye,
+        bye.to_header()?.value(),
+        &format!("sip:bob@{}", call.peer.local_addr()?),
+    );
+    call.peer.send_to(bye_ok.as_bytes(), call.uac).await?;
+
+    // No duplicate initial ACK may follow.
+    let mut extra_buf = [0; 4096];
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(150),
+            call.peer.recv_from(&mut extra_buf)
+        )
+        .await
+        .is_err(),
+        "dropped confirmed invite must not send a duplicate ACK"
+    );
+
+    // Retransmitting the 200 OK during Timer M must still receive the exact
+    // cached ACK via `EndpointInner::finished_invite_acks`.
+    let retransmitted_ok = response(
+        &call.invite,
+        &format!("{};tag=peer", call.invite.to_header()?.value()),
+        &format!("sip:answered@{}", call.peer.local_addr()?),
+    );
+    call.peer
+        .send_to(retransmitted_ok.as_bytes(), call.uac)
+        .await?;
+    let cached_ack = request(&call.peer, Method::Ack).await;
+    assert_eq!(
+        cached_ack.via_header()?.value(),
+        first_ack.via_header()?.value(),
+        "retransmitted 200 OK must reuse the cached ACK"
+    );
+    assert!(
+        call.dialog.state().is_terminated(),
+        "abandoned confirmed dialog must end terminated after BYE"
+    );
     Ok(())
 }

@@ -176,6 +176,8 @@ pub struct Transaction {
     pub connection: Option<SipConnection>,
     pub last_response: Option<Response>,
     pub last_ack: Option<Request>,
+    last_ack_sent: bool,
+    last_response_connection: Option<SipConnection>,
     // Unencoded dialog routes, retained across target refresh and auth retry.
     pub(crate) dialog_route_set: Option<Vec<crate::sip::Route>>,
     successful_acks: AckCache,
@@ -235,6 +237,8 @@ impl Transaction {
             state,
             last_response: None,
             last_ack: None,
+            last_ack_sent: false,
+            last_response_connection: None,
             dialog_route_set: None,
             successful_acks: AckCache::new(),
             defer_success_ack: false,
@@ -880,6 +884,8 @@ impl Transaction {
                 if self.defer_success_ack {
                     return Err(e);
                 }
+            } else {
+                self.last_ack_sent = true;
             }
         } else {
             debug!(key = %self.key, "no connection for ack");
@@ -1386,6 +1392,8 @@ impl Transaction {
                 .unwrap_or_else(crate::dialog::lifecycle::LifecycleTime::now),
         );
         if auto_ack_client_invite {
+            self.last_ack_sent = false;
+            self.last_response_connection = connection.clone();
             if let Err(e) = self.send_ack(connection).await {
                 warn!(
                     key = %self.key,
@@ -1397,6 +1405,14 @@ impl Transaction {
         }
 
         Some(SipMessage::Response(resp))
+    }
+
+    pub(crate) fn last_ack_sent(&self) -> bool {
+        self.last_ack_sent
+    }
+
+    pub(crate) fn last_response_connection(&self) -> Option<SipConnection> {
+        self.last_response_connection.clone()
     }
 
     /// Retransmit `last_response` and re-arm Timer G with a doubled interval
