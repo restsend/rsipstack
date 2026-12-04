@@ -3,9 +3,10 @@
 //! that the application answers after the peer's BYE must not produce a
 //! `Confirmed` notification after `Terminated`.
 use crate::dialog::{
-    dialog::{Dialog, DialogState, DialogStateReceiver},
+    dialog::{Dialog, DialogState, DialogStateReceiver, TerminatedReason},
     dialog_layer::DialogLayer,
     invite_dialog::InviteDialog,
+    server_dialog::ServerInviteDialog,
 };
 use crate::sip::{prelude::HeadersExt, Method, Response, SipMessage, StatusCode};
 use crate::transport::{udp::UdpConnection, TransportLayer};
@@ -39,14 +40,30 @@ impl Peer {
         to_tag: Option<&str>,
         headers: &str,
     ) {
+        let msg = self.request_with_headers(method, cseq, to_tag, headers);
+        self.socket.send_to(msg.as_bytes(), self.uas).await.unwrap();
+    }
+
+    fn request_with_headers(
+        &self,
+        method: Method,
+        cseq: u32,
+        to_tag: Option<&str>,
+        headers: &str,
+    ) -> String {
         let addr = self.socket.local_addr().unwrap();
         let to = match to_tag {
             Some(tag) => format!("<sip:bob@{}>;tag={tag}", self.uas),
             None => format!("<sip:bob@{}>", self.uas),
         };
-        let msg = format!(
+        let branch_method = if method == Method::Cancel {
+            &Method::Invite
+        } else {
+            &method
+        };
+        format!(
             "{method} sip:bob@{uas} SIP/2.0\r\n\
-             Via: SIP/2.0/UDP {addr};branch=z9hG4bK-{method}-{cseq}\r\n\
+             Via: SIP/2.0/UDP {addr};branch=z9hG4bK-{branch_method}-{cseq}\r\n\
              Max-Forwards: 70\r\n\
              From: <sip:alice@{addr}>;tag={FROM_TAG}\r\n\
              To: {to}\r\n\
@@ -56,8 +73,7 @@ impl Peer {
              {headers}\
              Content-Length: 0\r\n\r\n",
             uas = self.uas,
-        );
-        self.socket.send_to(msg.as_bytes(), self.uas).await.unwrap();
+        )
     }
 
     /// Wait for the final response to the request with `cseq`.
@@ -145,6 +161,59 @@ async fn test_terminating_remote_bye_is_available_with_the_termination() -> crat
 }
 
 #[tokio::test]
+async fn test_terminating_remote_cancel_is_available_with_the_termination() -> crate::Result<()> {
+    check_terminating_remote_cancel(false).await
+}
+
+#[tokio::test]
+async fn test_legacy_server_dialog_retains_terminating_remote_cancel() -> crate::Result<()> {
+    check_terminating_remote_cancel(true).await
+}
+
+async fn check_terminating_remote_cancel(legacy_handler: bool) -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let _guard = token.clone().drop_guard();
+    let (mut states, mut dialogs, peer) = setup_with_invite_handler(&token, legacy_handler).await?;
+
+    peer.send_request(Method::Invite, 1, None).await;
+    let dialog = tokio::time::timeout(Duration::from_secs(2), dialogs.recv())
+        .await
+        .expect("timeout waiting for the server dialog")
+        .unwrap();
+    dialog.ringing(None, None)?;
+    assert!(dialog.remote_termination_request().is_none());
+
+    let reason = "Reason: SIP;cause=200;text=\"Call completed elsewhere\"";
+    let cancel = peer.request_with_headers(Method::Cancel, 1, None, &format!("{reason}\r\n"));
+    // Keep the INVITE transaction identifiers but use a different datagram
+    // source so the test distinguishes the CANCEL's sender from the INVITE's.
+    let cancel_sender = UdpSocket::bind("127.0.0.1:0").await?;
+    cancel_sender.send_to(cancel.as_bytes(), peer.uas).await?;
+    let terminated = loop {
+        if let DialogState::Terminated(_, reason) = next_state(&mut states).await {
+            break reason;
+        }
+    };
+    assert!(matches!(terminated, TerminatedReason::UacCancel));
+    let (cancel, source) = dialog
+        .remote_termination_request()
+        .expect("matched CANCEL accompanies Terminated");
+    assert_eq!(cancel.method, Method::Cancel);
+    assert_eq!(cancel.cseq_header()?.seq()?, 1);
+    assert!(cancel
+        .headers
+        .iter()
+        .any(|header| header.to_string() == reason));
+    assert_eq!(
+        source
+            .expect("received CANCEL has a transport source")
+            .get_socketaddr()?,
+        cancel_sender.local_addr()?
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_local_bye_leaves_remote_termination_request_none() -> crate::Result<()> {
     let token = CancellationToken::new();
     let _guard = token.clone().drop_guard();
@@ -215,6 +284,13 @@ async fn test_local_bye_leaves_remote_termination_request_none() -> crate::Resul
 async fn setup(
     token: &CancellationToken,
 ) -> crate::Result<(DialogStateReceiver, UnboundedReceiver<InviteDialog>, Peer)> {
+    setup_with_invite_handler(token, false).await
+}
+
+async fn setup_with_invite_handler(
+    token: &CancellationToken,
+    legacy_handler: bool,
+) -> crate::Result<(DialogStateReceiver, UnboundedReceiver<InviteDialog>, Peer)> {
     let transport_layer = TransportLayer::new(token.child_token());
     let udp = UdpConnection::create_connection(
         "127.0.0.1:0".parse().unwrap(),
@@ -254,7 +330,16 @@ async fn setup(
             };
             if let Some(mut dialog) = dialog {
                 tokio::spawn(async move {
-                    let _ = dialog.handle(&mut tx).await;
+                    match &mut dialog {
+                        Dialog::Invite(invite) if legacy_handler => {
+                            let mut legacy =
+                                ServerInviteDialog::from_inner(Arc::clone(&invite.inner));
+                            let _ = legacy.handle(&mut tx).await;
+                        }
+                        _ => {
+                            let _ = dialog.handle(&mut tx).await;
+                        }
+                    }
                 });
             }
         }

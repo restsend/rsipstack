@@ -178,6 +178,7 @@ pub struct Transaction {
     pub last_ack: Option<Request>,
     last_ack_sent: bool,
     last_response_connection: Option<SipConnection>,
+    pub(crate) remote_cancel_source: Option<SipAddr>,
     // Unencoded dialog routes, retained across target refresh and auth retry.
     pub(crate) dialog_route_set: Option<Vec<crate::sip::Route>>,
     successful_acks: AckCache,
@@ -239,6 +240,7 @@ impl Transaction {
             last_ack: None,
             last_ack_sent: false,
             last_response_connection: None,
+            remote_cancel_source: None,
             dialog_route_set: None,
             successful_acks: AckCache::new(),
             defer_success_ack: false,
@@ -1175,7 +1177,15 @@ impl Transaction {
                     .await
                     .ok();
             }
-            return forward_to_tu.then(|| req.into());
+            if forward_to_tu {
+                // The INVITE and CANCEL may arrive from different peers.
+                self.remote_cancel_source = connection
+                    .as_ref()
+                    .and_then(SipConnection::get_remote_addr)
+                    .cloned();
+                return Some(req.into());
+            }
+            return None;
         }
 
         match self.state {
