@@ -735,6 +735,21 @@ impl ServerInviteDialog {
             // Accept BYE even in WaitAck state — remote may tear down call
             // before ACK arrives (common with SIP proxies)
             crate::sip::Method::Bye => return self.handle_bye(tx).await,
+            // WaitAck tolerance: per RFC 3261 Section 12 the dialog is
+            // ESTABLISHED when the 2xx is sent - the ACK only completes the
+            // INVITE transaction. A lost or delayed ACK (plain UDP loss, or
+            // a rolling-upgrade takeover race) must not blackhole in-dialog
+            // requests: silently ignoring INFO here left established dialogs
+            // unable to process DTMF/UPDATE forever, with the peer's Timer F
+            // expiring and no response sent at all. Serve them exactly as
+            // the Confirmed state does; a late ACK still transitions the
+            // dialog to Confirmed when it arrives.
+            crate::sip::Method::Info => return self.handle_info(tx).await,
+            crate::sip::Method::Update => return self.handle_update(tx).await,
+            crate::sip::Method::Options => return self.handle_options(tx).await,
+            crate::sip::Method::Message => return self.handle_message(tx).await,
+            crate::sip::Method::Notify => return self.handle_notify(tx).await,
+            crate::sip::Method::Refer => return self.handle_refer(tx).await,
             _ => {
                 // ignore other requests in non-confirmed state
                 Ok(())

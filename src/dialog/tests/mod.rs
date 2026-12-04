@@ -12,6 +12,7 @@ mod test_dialog_states;
 mod test_forked_2xx_bye;
 mod test_in_dialog_provisional;
 mod test_in_dialog_via;
+mod test_info_during_waitack;
 mod test_invite_auth_challenge;
 mod test_invite_overlap;
 mod test_prack;

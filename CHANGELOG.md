@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.12
+
+- Server INVITE dialogs tolerate in-dialog requests while parked in WaitAck:
+  INFO, OPTIONS, UPDATE, MESSAGE, NOTIFY and REFER are dispatched to the
+  application exactly as in the Confirmed state, and serving them unwinds the
+  dialog back to Confirmed. Previously only BYE was accepted in WaitAck; every
+  other in-dialog request was silently ignored with no response, so a lost or
+  delayed 2xx-ACK (plain UDP loss, or a rolling-upgrade takeover race) left
+  established dialogs unable to carry mid-call signaling - DTMF INFO blackholed
+  and the peer's Timer F expired with nothing sent. A late ACK still transitions
+  the dialog to Confirmed (`invite_dialog::InviteDialog::handle`,
+  `server_dialog::ServerInviteDialog::handle`).
+
+
 ## 0.8.8
 
 - INVITE dialogs expose the accepted peer BYE and its optional source address
