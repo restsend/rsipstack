@@ -879,10 +879,11 @@ impl ServerInviteDialog {
                         crate::sip::Method::Cancel => {
                             debug!(id = %self.id(),"received cancel {}", req.uri);
                             tx.reply(crate::sip::StatusCode::RequestTerminated).await?;
-                            self.inner.transition(DialogState::Terminated(
+                            self.inner.terminate_from_remote_cancel(
                                 self.id(),
-                                TerminatedReason::UacCancel,
-                            ));
+                                req,
+                                tx.remote_cancel_source.take(),
+                            );
                             break;
                         }
                         _ => {}

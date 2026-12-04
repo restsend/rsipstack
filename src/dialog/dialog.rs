@@ -2101,6 +2101,24 @@ impl DialogInner {
         self.transition_locked(&mut state, DialogState::Terminated(id, reason));
     }
 
+    pub(super) fn terminate_from_remote_cancel(
+        &self,
+        id: DialogId,
+        request: Request,
+        source: Option<SipAddr>,
+    ) {
+        let mut state = self.state.lock();
+        if state.is_terminated() {
+            return;
+        }
+
+        *self.remote_termination_request.lock() = Some(Box::new((request, source)));
+        self.transition_locked(
+            &mut state,
+            DialogState::Terminated(id, TerminatedReason::UacCancel),
+        );
+    }
+
     pub(super) fn transition(&self, state: DialogState) {
         // Decide under the state lock and notify only transitions that are
         // applied, while still holding it, so notifications follow the order
