@@ -21,7 +21,7 @@ use crate::{
         invite_usage::{InviteReservation, InviteUsage},
         key::{TransactionKey, TransactionRole},
         make_uuid_v4,
-        transaction::{Transaction, TransactionEventSender},
+        transaction::{Transaction, TransactionEvent, TransactionEventSender},
     },
     transport::{SipAddr, SipConnection},
     Result,
@@ -2101,6 +2101,36 @@ impl DialogInner {
         self.transition_locked(&mut state, DialogState::Terminated(id, reason));
     }
 
+    /// Queue a provisional response or the initial 200 and publish its state
+    /// as one operation. The transaction may wake on another thread in send().
+    pub(super) fn respond_to_initial_invite(&self, response: Response) -> Result<()> {
+        let id = self.id.lock().clone();
+        let mut state = self.state.lock();
+        if !state.can_cancel() {
+            return Ok(());
+        }
+        self.tu_sender
+            .send(TransactionEvent::Respond(response.clone()))?;
+        let next = if response.status_code == StatusCode::OK {
+            DialogState::WaitAck(id, response)
+        } else {
+            DialogState::Early(id, response)
+        };
+        self.transition_locked(&mut state, next);
+        Ok(())
+    }
+
+    /// Only the initial INVITE transaction can supply this ACK. Publish the
+    /// answer before notifying observers, preserving the INVITE response.
+    pub(super) fn confirm_initial_ack(&self, ack: Request) {
+        let mut state = self.state.lock();
+        if let DialogState::WaitAck(id, response) = &*state {
+            let next = DialogState::Confirmed(id.clone(), response.clone());
+            self.remote_ack.lock().replace(ack);
+            self.transition_locked(&mut state, next);
+        }
+    }
+
     pub(super) fn transition(&self, state: DialogState) {
         // Decide under the state lock and notify only transitions that are
         // applied, while still holding it, so notifications follow the order
@@ -2173,7 +2203,8 @@ impl DialogInner {
             | DialogState::Notify(_, _, _)
             | DialogState::Info(_, _, _)
             | DialogState::Options(_, _, _)
-            | DialogState::Refer(_, _, _) => {
+            | DialogState::Refer(_, _, _)
+            | DialogState::Message(_, _, _) => {
                 // Try to send state update, but don't fail if channel is closed
                 self.state_sender.send(state).ok();
                 return;

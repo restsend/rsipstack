@@ -1,5 +1,5 @@
 //! RFC 3515 regression: after an in-dialog REFER is answered (usually 202),
-//! the dialog must return to `Confirmed` — the implicit subscription's
+//! the dialog must stay `Confirmed` — the implicit subscription's
 //! NOTIFYs are in-dialog requests that need the confirmed dialog. Leaving
 //! the dialog in the `Refer` state starved the referrer of every NOTIFY.
 use crate::dialog::{
@@ -14,7 +14,7 @@ use crate::transport::TransportLayer;
 use crate::EndpointBuilder;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio_util::sync::CancellationToken;
@@ -100,10 +100,10 @@ async fn recv_message(
     Some((String::from_utf8_lossy(&buf[..len]).to_string(), src))
 }
 
-/// Confirm a call, then REFER it: the dialog must answer 202, return to
-/// Confirmed, and `notify_refer` must deliver the 100 Trying NOTIFY.
+/// A 202 to REFER preserves the original confirmation and the implicit
+/// subscription can send its 100 Trying NOTIFY.
 #[tokio::test]
-async fn test_refer_returns_dialog_to_confirmed_and_notify_works() -> crate::Result<()> {
+async fn test_refer_preserves_invite_confirmation_and_notify_works() -> crate::Result<()> {
     let token = CancellationToken::new();
     let Harness {
         mut states,
@@ -162,6 +162,16 @@ async fn test_refer_returns_dialog_to_confirmed_and_notify_works() -> crate::Res
     );
     peer.send_to(ack.as_bytes(), uas).await?;
 
+    let invite_response = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let DialogState::Confirmed(_, response) = states.recv().await.unwrap() {
+                break response;
+            }
+        }
+    })
+    .await
+    .expect("the initial INVITE ACK confirms the call");
+
     // In-dialog REFER transferring the call elsewhere.
     let refer = format!(
         "REFER sip:bob@{uas} SIP/2.0\r\n\
@@ -178,24 +188,17 @@ async fn test_refer_returns_dialog_to_confirmed_and_notify_works() -> crate::Res
     peer.send_to(refer.as_bytes(), uas).await?;
 
     // The application answers the REFER with 202 (as an RFC 3515 referee).
-    let mut refer_handle = None;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        while let Ok(state) = states.try_recv() {
-            if let DialogState::Refer(_, _, handle) = state {
-                refer_handle = Some(handle);
-            }
-        }
-        if refer_handle.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let refer_handle = refer_handle.expect("the dialog never surfaced the REFER");
-    refer_handle
+    let DialogState::Refer(_, _, handle) =
+        tokio::time::timeout(Duration::from_secs(2), states.recv())
+            .await
+            .expect("REFER event")
+            .unwrap()
+    else {
+        panic!("expected REFER");
+    };
+    handle
         .reply(StatusCode::Other(202, "Accepted".into()))
-        .await
-        .ok();
+        .await?;
 
     // The referrer sees the 202 ...
     let saw_202 = loop {
@@ -208,39 +211,12 @@ async fn test_refer_returns_dialog_to_confirmed_and_notify_works() -> crate::Res
     };
     assert!(saw_202);
 
-    // ... and the dialog re-surfaces a Confirmed event: in-dialog request
-    // events do not change the stored state, but TU-side logic (e.g. a
-    // pending refer NOTIFY) waits on the Confirmed event after answering.
-    // Without `return_to_confirmed` in handle_refer it never arrives.
-    let reconfirmed = {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut seen = false;
-        while Instant::now() < deadline {
-            while let Ok(state) = states.try_recv() {
-                if matches!(state, DialogState::Confirmed(..)) {
-                    seen = true;
-                }
-            }
-            if seen {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        seen
-    };
-    assert!(
-        reconfirmed,
-        "answering the REFER must re-surface a Confirmed event for the dialog"
-    );
-    assert!(dialog.state().is_confirmed());
+    assert!(matches!(dialog.state(), DialogState::Confirmed(_, r) if r == invite_response));
 
-    // The 100 Trying NOTIFY for the implicit subscription goes out.
-    let notify = dialog.notify_refer(StatusCode::Trying, "active").await;
-    assert!(
-        notify.is_ok(),
-        "notify_refer must work once the dialog is Confirmed again: {:?}",
-        notify.err()
-    );
+    // The referrer answers the NOTIFY while its transaction is still live.
+    let notifier = dialog.clone();
+    let notify =
+        tokio::spawn(async move { notifier.notify_refer(StatusCode::Trying, "active").await });
     let saw_notify = loop {
         let (text, src) = recv_message(&peer, &mut buf, Duration::from_secs(2))
             .await
@@ -280,6 +256,16 @@ async fn test_refer_returns_dialog_to_confirmed_and_notify_works() -> crate::Res
         }
     };
     assert!(saw_notify);
+    let received = tokio::time::timeout(Duration::from_secs(2), notify)
+        .await
+        .expect("NOTIFY transaction completes")
+        .unwrap()?
+        .unwrap();
+    assert_eq!(received.status_code, StatusCode::OK);
+    assert!(
+        states.try_recv().is_err(),
+        "REFER published another confirmation"
+    );
 
     token.cancel();
     Ok(())
