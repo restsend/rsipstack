@@ -1609,9 +1609,9 @@ impl DialogInner {
                             };
                             // Keep the exact ACK (including SDP) until Timer M,
                             // including a rejecting answer followed by BYE.
-                            crate::platform::spawn(
-                                async move { while tx.receive().await.is_some() {} },
-                            );
+                            crate::platform::spawn_detached(async move {
+                                while tx.receive().await.is_some() {}
+                            });
                             if let Err(error) = answer {
                                 if !self.is_terminated() {
                                     let id = self.id.lock().clone();
@@ -2216,7 +2216,7 @@ impl DialogInner {
         };
         let cseq = tx.original.cseq_header()?.seq()?;
         let timeout_duration = self.endpoint_inner.option.t1x64;
-        let result = crate::platform::timeout(timeout_duration, async {
+        let result = crate::platform::timeout_opt(timeout_duration, async {
             while let Some(cmd) = rx.recv().await {
                 match cmd {
                     TransactionCommand::Respond {
@@ -2255,8 +2255,8 @@ impl DialogInner {
         .await;
 
         match result {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) | Err(_) => {
+            Some(Ok(())) => Ok(()),
+            Some(Err(_)) | None => {
                 let id = self.id.lock().to_string();
                 warn!(
                     id,

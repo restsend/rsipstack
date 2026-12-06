@@ -57,10 +57,10 @@ pub(crate) type TransportWhitelistRef = Arc<dyn TransportWhitelist>;
 
 /// No-backend placeholder: domain resolution requires a real backend
 /// (tokio today, embassy + embassy-net DNS in WP3).
-#[cfg(not(feature = "platform-tokio"))]
+#[cfg(any(not(feature = "platform-tokio"), feature = "platform-embassy"))]
 struct UnimplementedDomainResolver;
 
-#[cfg(not(feature = "platform-tokio"))]
+#[cfg(any(not(feature = "platform-tokio"), feature = "platform-embassy"))]
 #[async_trait]
 impl DomainResolver for UnimplementedDomainResolver {
     async fn resolve(&self, target: &SipAddr) -> Result<SipAddr> {
@@ -206,6 +206,13 @@ impl TransportLayer {
 
     #[cfg(feature = "platform-tokio")]
     pub fn new(cancel_token: CancellationToken) -> Self {
+        #[cfg(feature = "platform-embassy")]
+        if crate::platform::embassy_runtime() {
+            return Self::new_with_domain_resolver(
+                cancel_token,
+                Box::new(UnimplementedDomainResolver),
+            );
+        }
         let domain_resolver = Box::new(DefaultDomainResolver::default());
         Self::new_with_domain_resolver(cancel_token, domain_resolver)
     }
@@ -528,8 +535,9 @@ impl TransportLayerInner {
         }
         // TLS client dial for embedded backends: no tokio, no rustls — the
         // `platform::tls` connector seam owns the TCP dial and the handshake.
-        #[cfg(not(all(feature = "platform-tokio", feature = "rustls")))]
-        if let Some(Transport::Tls) = target.r#type {
+        let platform_tls = !cfg!(all(feature = "platform-tokio", feature = "rustls"))
+            || crate::platform::embassy_runtime();
+        if platform_tls && target.r#type == Some(Transport::Tls) {
             let sip_connection = SipConnection::TlsPlatform(
                 crate::transport::tls_platform::PlatformTlsConnection::connect(
                     target,
@@ -542,8 +550,11 @@ impl TransportLayerInner {
             return Ok((sip_connection, target.clone()));
         }
         #[cfg(feature = "platform-tokio")]
-        if let Some(Transport::Tcp | Transport::Tls | Transport::Ws | Transport::Wss) =
-            target.r#type
+        if !crate::platform::embassy_runtime()
+            && matches!(
+                target.r#type,
+                Some(Transport::Tcp | Transport::Tls | Transport::Ws | Transport::Wss)
+            )
         {
             let sip_connection = match target.r#type {
                 #[cfg(feature = "platform-tokio")]
@@ -639,13 +650,13 @@ impl TransportLayerInner {
         #[cfg_attr(not(feature = "platform-tokio"), allow(unused_variables))]
         let sender = self.transport_tx.clone();
         match transport {
-            // Backend-agnostic: `platform::spawn` and `serve_loop_with_whitelist`
+            // Backend-agnostic: `platform::spawn_detached` and `serve_loop_with_whitelist`
             // work on every backend — without this arm, embassy (no_std) endpoints
             // silently never read their UDP listeners and inbound responses die
             // in the socket shim.
             SipConnection::Udp(transport) => {
                 let transport_layer_inner = self.clone();
-                crate::platform::spawn(async move {
+                crate::platform::spawn_detached(async move {
                     // embassy spawn demands `Output = ()`; the loop logs its
                     // own exit, so the Result carries no information here.
                     let _ = transport
@@ -683,7 +694,7 @@ impl TransportLayerInner {
             .unwrap_or_else(|| "-".to_string());
         info!(addr=%transport.get_addr(), remote=%remote_addr, "serve_connection: starting serve_loop");
         let connections = self.connections.clone();
-        crate::platform::spawn(async move {
+        crate::platform::spawn_detached(async move {
             match sender_clone.send(TransportEvent::New(transport.clone())) {
                 Ok(()) => {
                     info!(addr=%transport.get_addr(), remote=%remote_addr, "serve_connection: New event sent");

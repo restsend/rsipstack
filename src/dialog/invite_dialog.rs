@@ -303,7 +303,7 @@ impl InviteDialog {
             return;
         }
         let dialog = self.clone();
-        let _handle = crate::platform::spawn(async move {
+        crate::platform::spawn_detached(async move {
             if !dialog.inner.can_cancel() {
                 return;
             }
@@ -318,7 +318,7 @@ impl InviteDialog {
     /// 2xx (unless `auto_ack_2xx` is off), then a BYE follows.
     pub(super) fn bye_2xx_of_cancelled(&self, resp: Response) {
         let dialog = self.clone();
-        let _handle = crate::platform::spawn(async move {
+        crate::platform::spawn_detached(async move {
             super::invitation::bye_if_2xx(&dialog, Some(resp)).await;
         });
     }
