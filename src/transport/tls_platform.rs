@@ -1,4 +1,4 @@
-//! no_std TLS client connection carried by the [`crate::platform::tls`] seam.
+//! no_std TLS or TCP client connection carried by the [`crate::platform::tls`] seam.
 //!
 //! The tokio build dials TLS inside [`crate::transport::tls`] (rustls, with the
 //! platform connector taking precedence). Embedded builds (embassy) have no
@@ -26,10 +26,12 @@ use core::net::SocketAddr;
 
 const MAX_SIP_MESSAGE_SIZE: usize = 65535;
 
-/// SIP-over-TLS client connection for embedded backends (platform connector
-/// seam). Reliable, stream-framed, carries `Transport::Tls`.
+/// SIP-over-TLS (or plain TCP) client connection for embedded backends
+/// (platform connector seam). Reliable, stream-framed, carries
+/// `Transport::Tls` or `Transport::Tcp`.
 #[derive(Clone)]
 pub struct PlatformTlsConnection {
+    transport: Transport,
     stream: Arc<dyn crate::platform::tls::TlsStream>,
     local_addr: SipAddr,
     remote_addr: SipAddr,
@@ -52,6 +54,31 @@ impl PlatformTlsConnection {
                     .to_string(),
             )
         })?;
+        Self::connect_with(connector, Transport::Tls, target, server_name, cancel_token).await
+    }
+
+    /// Dial `target` over plain TCP through the registered TCP connector
+    /// ([`crate::platform::tls::set_tcp_connector`]).
+    pub async fn connect_tcp(
+        target: &SipAddr,
+        cancel_token: Option<CancellationToken>,
+    ) -> Result<Self> {
+        let connector = crate::platform::tls::tcp_connector().ok_or_else(|| {
+            Error::Error(
+                "TCP: no platform connector registered (platform::tls::set_tcp_connector)"
+                    .to_string(),
+            )
+        })?;
+        Self::connect_with(connector, Transport::Tcp, target, None, cancel_token).await
+    }
+
+    async fn connect_with(
+        connector: Arc<dyn crate::platform::tls::TlsConnector>,
+        transport: Transport,
+        target: &SipAddr,
+        server_name: Option<&str>,
+        cancel_token: Option<CancellationToken>,
+    ) -> Result<Self> {
         let addr: SocketAddr = target.get_socketaddr()?;
         let server_name = server_name
             .map(String::from)
@@ -62,10 +89,11 @@ impl PlatformTlsConnection {
         };
         let stream = connector.connect(&config, addr).await?;
         let local = SipAddr {
-            r#type: Some(Transport::Tls),
+            r#type: Some(transport),
             addr: stream.local_addr()?.into(),
         };
         Ok(Self {
+            transport,
             stream: Arc::from(stream),
             local_addr: local,
             remote_addr: target.clone(),
@@ -77,6 +105,11 @@ impl PlatformTlsConnection {
         &self.local_addr
     }
 
+    /// `Transport::Tls` or `Transport::Tcp`.
+    pub fn transport(&self) -> Transport {
+        self.transport
+    }
+
     pub fn get_remote_addr(&self) -> &SipAddr {
         &self.remote_addr
     }
@@ -85,7 +118,7 @@ impl PlatformTlsConnection {
         self.cancel_token.clone()
     }
 
-    /// Whether `self` and `other` wrap the same underlying TLS stream.
+    /// Whether `self` and `other` wrap the same underlying stream.
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.stream, &other.stream)
     }
@@ -98,7 +131,7 @@ impl PlatformTlsConnection {
         self.stream.send_all(data.to_vec()).await
     }
 
-    /// Receives chunks from the TLS stream, frames them into SIP messages and
+    /// Receives chunks from the stream, frames them into SIP messages and
     /// forwards them on `sender`. Exits when the stream errors or closes (an
     /// empty chunk signals backend EOF).
     pub async fn serve_loop(&self, sender: TransportSender) -> Result<()> {
@@ -110,15 +143,23 @@ impl PlatformTlsConnection {
             let chunk = match self.stream.recv().await {
                 Ok(chunk) => chunk,
                 Err(e) => {
-                    tracing::warn!(error = %e, "tlsplatform: recv error, closing connection");
+                    tracing::warn!(
+                        error = %e,
+                        transport = %self.transport,
+                        "platform connection: recv error, closing connection"
+                    );
                     return Err(Error::Error(alloc::format!(
-                        "tls platform recv from {remote_addr}: {e}"
+                        "{} platform recv from {remote_addr}: {e}",
+                        self.transport
                     )));
                 }
             };
             if chunk.is_empty() {
                 // Backend EOF signal: the connection is gone.
-                tracing::warn!("tlsplatform: backend EOF, serve_loop exits");
+                tracing::warn!(
+                    transport = %self.transport,
+                    "platform connection: backend EOF, serve_loop exits"
+                );
                 return Ok(());
             }
             if buffer.len() + chunk.len() > MAX_SIP_MESSAGE_SIZE {
@@ -140,7 +181,7 @@ impl PlatformTlsConnection {
                         let msg = SipConnection::update_msg_received(
                             msg,
                             remote_socket_addr,
-                            Transport::Tls,
+                            self.transport,
                         )?;
                         if let Err(e) = sender.send(TransportEvent::Incoming(
                             msg,
@@ -163,13 +204,21 @@ impl PlatformTlsConnection {
 
 impl core::fmt::Display for PlatformTlsConnection {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "TLS {} -> {}", self.local_addr, self.remote_addr)
+        write!(
+            f,
+            "{} {} -> {}",
+            self.transport, self.local_addr, self.remote_addr
+        )
     }
 }
 
 impl core::fmt::Debug for PlatformTlsConnection {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "TLS {} -> {}", self.local_addr, self.remote_addr)
+        write!(
+            f,
+            "{} {} -> {}",
+            self.transport, self.local_addr, self.remote_addr
+        )
     }
 }
 
@@ -327,5 +376,106 @@ mod tests {
             }
             _ => panic!("expected message frame"),
         }
+    }
+}
+
+#[cfg(all(test, feature = "platform-tokio"))]
+mod tcp_connector_tests {
+    use super::*;
+    use crate::platform::tls as seam;
+    use alloc::boxed::Box;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Dials plain TCP with tokio, as an embedded backend would with
+    /// embassy-net.
+    struct TcpConnector;
+
+    #[async_trait::async_trait]
+    impl seam::TlsConnector for TcpConnector {
+        async fn connect(
+            &self,
+            _config: &seam::TlsClientConfig,
+            addr: SocketAddr,
+        ) -> Result<Box<dyn seam::TlsStream>> {
+            let tcp = tokio::net::TcpStream::connect(addr).await?;
+            let local = tcp.local_addr()?;
+            Ok(Box::new(TcpStream {
+                inner: tcp.into(),
+                local,
+            }))
+        }
+    }
+
+    struct TcpStream {
+        inner: tokio::sync::Mutex<tokio::net::TcpStream>,
+        local: SocketAddr,
+    }
+
+    #[async_trait::async_trait]
+    impl seam::TlsStream for TcpStream {
+        async fn recv(&self) -> Result<Vec<u8>> {
+            let mut buf = vec![0u8; 512];
+            let n = self.inner.lock().await.read(&mut buf).await?;
+            buf.truncate(n);
+            Ok(buf)
+        }
+
+        async fn send_all(&self, data: Vec<u8>) -> Result<()> {
+            self.inner.lock().await.write_all(&data).await?;
+            Ok(())
+        }
+
+        async fn shutdown(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn local_addr(&self) -> Result<SocketAddr> {
+            Ok(self.local)
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_connector_carries_tcp_transport() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(
+                concat!(
+                    "OPTIONS sip:alice@example.com SIP/2.0\r\n",
+                    "Via: SIP/2.0/TCP 192.0.2.1:5060;branch=z9hG4bK1\r\n",
+                    "From: <sip:bob@example.com>;tag=1\r\n",
+                    "To: <sip:alice@example.com>\r\n",
+                    "Call-ID: 1@example\r\n",
+                    "CSeq: 1 OPTIONS\r\n",
+                    "Content-Length: 0\r\n",
+                    "\r\n",
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            sock
+        });
+
+        seam::set_tcp_connector(Arc::new(TcpConnector));
+        let target = SipAddr {
+            r#type: Some(Transport::Tcp),
+            addr: addr.into(),
+        };
+        let conn = PlatformTlsConnection::connect_tcp(&target, None)
+            .await
+            .unwrap();
+        assert_eq!(conn.get_addr().r#type, Some(Transport::Tcp));
+
+        let (tx, mut rx) = crate::platform::mpsc::unbounded_channel();
+        let serve = conn.clone();
+        tokio::spawn(async move { serve.serve_loop(tx).await });
+        let Some(TransportEvent::Incoming(SipMessage::Request(_), connection, _)) = rx.recv().await
+        else {
+            panic!("expected an incoming request");
+        };
+        assert_eq!(connection.transport(), Transport::Tcp);
+        drop(peer.await.unwrap());
     }
 }

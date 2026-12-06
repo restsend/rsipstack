@@ -46,8 +46,11 @@ cargo check --no-default-features --features platform-embassy
   `platform::tls::set_client_connector` and every
   `TlsConnection::connect` rides it. Host builds without a registered
   connector keep using the built-in rustls path.
-- TCP / WebSocket transports still require `platform-tokio`; on embedded,
-  use UDP or SIPS today.
+- **SIP over TCP (client role)** goes through the same seam: register a
+  backend with `platform::tls::set_tcp_connector` and `;transport=tcp`
+  targets are dialed through it. Builds with `platform-tokio` ignore this
+  connector and dial TCP with tokio.
+- WebSocket transports and TCP/TLS listeners still require `platform-tokio`.
 - On no_std, register a `DomainResolver` instead of the tokio DNS resolver.
 
 ## Compatibility

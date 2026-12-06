@@ -188,7 +188,7 @@ impl SipConnection {
     pub fn transport(&self) -> Transport {
         match self {
             SipConnection::Udp(_) => Transport::Udp,
-            SipConnection::TlsPlatform(_) => Transport::Tls,
+            SipConnection::TlsPlatform(transport) => transport.transport(),
             #[cfg(feature = "platform-tokio")]
             SipConnection::Tcp(_) | SipConnection::TcpListener(_) => Transport::Tcp,
             #[cfg(feature = "rustls")]

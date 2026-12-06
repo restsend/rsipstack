@@ -1,10 +1,13 @@
-//! Backend-agnostic TLS client seam (SIPS).
+//! Backend-agnostic stream client seam: TLS (SIPS) and plain TCP.
 //!
 //! `transport::tls::TlsConnection::connect` consults the connector registered
 //! here before falling back to the built-in rustls path, so custom TLS stacks
 //! — including embedded ones over embassy-net (embedded-tls, esp-mbedtls) —
 //! can provide SIPS without tokio or rustls. Host builds are unaffected when
 //! nothing is registered.
+//!
+//! [`set_tcp_connector`] registers a second connector with the same traits for
+//! plain TCP; builds without `platform-tokio` dial `;transport=tcp` through it.
 //!
 //! The connector **owns the TCP dial**: each backend brings its own TCP stack
 //! (tokio on the host, embassy-net on embedded), so the seam only passes the
@@ -61,6 +64,7 @@ pub trait TlsConnector: Send + Sync + 'static {
 }
 
 static CLIENT_CONNECTOR: AtomicPtr<Arc<dyn TlsConnector>> = AtomicPtr::new(core::ptr::null_mut());
+static TCP_CONNECTOR: AtomicPtr<Arc<dyn TlsConnector>> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Registers the process-wide TLS client connector (thread-safe, leak-once).
 /// Call once during startup, before any SIPS connection.
@@ -77,6 +81,28 @@ pub fn clear_client_connector() {
 /// Returns the registered connector, if any.
 pub fn client_connector() -> Option<Arc<dyn TlsConnector>> {
     let ptr = CLIENT_CONNECTOR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        // The Arc was leaked at registration and outlives the process.
+        unsafe { Some((*ptr).clone()) }
+    }
+}
+
+/// Registers the process-wide plain TCP connector (thread-safe, leak-once).
+///
+/// Builds without `platform-tokio` dial SIP over TCP through it, with the same
+/// stream traits as TLS: the connector owns the TCP dial and its streams carry
+/// plain bytes; `TlsClientConfig` carries only the server name.  Builds with
+/// `platform-tokio` ignore this connector and dial TCP with tokio.
+pub fn set_tcp_connector(connector: Arc<dyn TlsConnector>) {
+    let leaked = alloc::boxed::Box::leak(alloc::boxed::Box::new(connector));
+    TCP_CONNECTOR.store(leaked as *mut Arc<dyn TlsConnector>, Ordering::Release);
+}
+
+/// Returns the registered TCP connector, if any.
+pub fn tcp_connector() -> Option<Arc<dyn TlsConnector>> {
+    let ptr = TCP_CONNECTOR.load(Ordering::Acquire);
     if ptr.is_null() {
         None
     } else {

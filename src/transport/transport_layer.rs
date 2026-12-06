@@ -549,6 +549,19 @@ impl TransportLayerInner {
             self.add_connection(sip_connection.clone());
             return Ok((sip_connection, target.clone()));
         }
+        // TCP client dial for embedded backends, through the same seam.
+        #[cfg(not(feature = "platform-tokio"))]
+        if let Some(Transport::Tcp) = target.r#type {
+            let sip_connection = SipConnection::TlsPlatform(
+                crate::transport::tls_platform::PlatformTlsConnection::connect_tcp(
+                    target,
+                    Some(self.cancel_token.child_token()),
+                )
+                .await?,
+            );
+            self.add_connection(sip_connection.clone());
+            return Ok((sip_connection, target.clone()));
+        }
         #[cfg(feature = "platform-tokio")]
         if !crate::platform::embassy_runtime()
             && matches!(
