@@ -103,7 +103,8 @@ impl InviteDialog {
         self.inner.remote_ack.lock().clone()
     }
 
-    /// The remote BYE that terminated this dialog and its transport source.
+    /// The remote BYE or CANCEL that terminated this dialog and its transport
+    /// source, when available. The request retains headers such as `Reason`.
     ///
     /// Available when the Terminated state is delivered. Local hangup and
     /// other termination paths return None.
@@ -1207,10 +1208,11 @@ impl InviteDialog {
                         Method::Cancel => {
                             debug!(id = %self.id(), "received cancel {}", req.uri);
                             tx.reply(StatusCode::RequestTerminated).await?;
-                            self.inner.transition(DialogState::Terminated(
+                            self.inner.terminate_from_remote_cancel(
                                 self.id(),
-                                TerminatedReason::UacCancel,
-                            ));
+                                req,
+                                tx.remote_cancel_source.take(),
+                            );
                             break;
                         }
                         _ => {}
