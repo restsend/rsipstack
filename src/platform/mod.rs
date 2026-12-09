@@ -8,11 +8,16 @@
 //! | `platform-tokio` (default, implies `std`) | tokio + parking_lot | server/desktop |
 //! | `platform-embassy` | embassy-time / embassy-sync / critical-section | embedded (ESP32-S3) |
 //!
-//! The backends are mutually exclusive: every embassy block is gated on
-//! `all(feature = "platform-embassy", not(feature = "platform-tokio"))`, so
-//! when both features are enabled (e.g. `--all-features`) the tokio backend
-//! wins. Embedded builds use
-//! `--no-default-features --features platform-embassy`.
+//! Embedded builds use `--no-default-features --features platform-embassy`.
+//! Both features can be on at once, e.g., when Cargo unifies features across a
+//! workspace that builds a tokio application and an embassy firmware's host
+//! tests. That build keeps the tokio types, and each process picks the
+//! runtime the stack runs on: tokio, until the process calls
+//! [`set_spawn_fn`], which moves the stack's tasks onto the injected spawn
+//! function, its timers onto embassy-time, and its dialing and default DNS
+//! resolution onto the embassy seams. The public [`spawn`],
+//! [`spawn_with_result`], and [`timeout`] keep their tokio signatures and
+//! need a tokio runtime.
 //!
 //! Deliberate differences:
 //! - `spawn` on the embassy backend goes through an **injected function
@@ -37,7 +42,7 @@ pub mod mpsc;
 pub use tokio::sync::mpsc;
 pub mod atomic64;
 pub mod net;
-#[cfg(not(feature = "std"))]
+#[cfg(any(not(feature = "std"), feature = "platform-embassy"))]
 pub mod rng;
 pub mod select;
 pub mod tls;
@@ -75,6 +80,10 @@ pub use tokio_util::sync::CancellationToken;
 /// Sleeps for the given duration.
 #[cfg(feature = "platform-tokio")]
 pub async fn sleep(dur: Duration) {
+    #[cfg(feature = "platform-embassy")]
+    if let Some(sleep) = embassy_impl::sleep_fn() {
+        return sleep(dur).await;
+    }
     tokio::time::sleep(dur).await;
 }
 
@@ -104,6 +113,44 @@ where
     tokio::spawn(future)
 }
 
+/// Whether the stack runs on the embassy runtime: always on embassy-only
+/// builds, and after [`set_spawn_fn`] when tokio is compiled in too.
+pub(crate) fn embassy_runtime() -> bool {
+    #[cfg(all(feature = "platform-tokio", feature = "platform-embassy"))]
+    {
+        embassy_impl::spawn_fn().is_some()
+    }
+    #[cfg(not(all(feature = "platform-tokio", feature = "platform-embassy")))]
+    {
+        cfg!(not(feature = "platform-tokio"))
+    }
+}
+
+/// Spawns a task, dropping its output, on the runtime the stack runs on.
+pub(crate) fn spawn_detached<F>(future: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    #[cfg(all(feature = "platform-tokio", feature = "platform-embassy"))]
+    if let Some(spawn) = embassy_impl::spawn_fn() {
+        spawn(alloc::boxed::Box::new(future));
+        return;
+    }
+    #[cfg(feature = "platform-tokio")]
+    tokio::spawn(future);
+    #[cfg(not(feature = "platform-tokio"))]
+    spawn(future);
+}
+
+/// Output of `future`, or `None` when `dur` elapses first, on the runtime the
+/// stack runs on.
+pub(crate) async fn timeout_opt<T>(dur: Duration, future: impl Future<Output = T>) -> Option<T> {
+    match select2(core::pin::pin!(future), core::pin::pin!(sleep(dur))).await {
+        Either::A(out) => Some(out),
+        Either::B(()) => None,
+    }
+}
+
 // ── embassy backend ──
 //
 // sleep/Instant → embassy-time；Notify → embassy-sync Signal；
@@ -112,15 +159,21 @@ where
 // [`set_spawn_fn`] after executor init).
 // CancellationToken keeps using tokio-util's `sync` feature — it does not
 // depend on the tokio runtime.
-#[cfg(all(feature = "platform-embassy", not(feature = "platform-tokio")))]
+#[cfg(feature = "platform-embassy")]
 pub mod embassy_impl {
     use alloc::boxed::Box;
+    #[cfg(not(feature = "platform-tokio"))]
     use alloc::sync::Arc;
     use core::future::Future;
     use core::sync::atomic::{AtomicPtr, Ordering};
 
+    #[cfg(not(feature = "platform-tokio"))]
     use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+    #[cfg(not(feature = "platform-tokio"))]
     use embassy_sync::signal::Signal;
+    // Only the embassy-only build uses embassy-sync.
+    #[cfg(feature = "platform-tokio")]
+    use embassy_sync as _;
 
     /// Spawn function injected by the application: hands a boxed future to the
     /// executor's task pool.
@@ -129,18 +182,55 @@ pub mod embassy_impl {
     static SPAWN_FN: AtomicPtr<SpawnFn> = AtomicPtr::new(core::ptr::null_mut());
 
     /// Called once by the application after executor init (thread-safe).
+    /// When tokio is compiled in too, this moves the stack onto the embassy
+    /// runtime for the rest of the process.
     pub fn set_spawn_fn(f: SpawnFn) {
+        // `SPAWN_FN` selects the runtime, so `sleep` must be ready first.
+        #[cfg(feature = "platform-tokio")]
+        let _ = SLEEP_FN.set(sleep);
         let leaked = alloc::boxed::Box::leak(alloc::boxed::Box::new(f));
         SPAWN_FN.store(leaked as *mut SpawnFn, Ordering::Release);
     }
 
+    #[cfg(feature = "platform-tokio")]
+    type SleepFn = fn(core::time::Duration) -> core::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    // Embassy-time is reached only through this pointer, which only
+    // `set_spawn_fn` stores, so a binary that never selects embassy needs no
+    // time driver.  This relies on the linker discarding unreferenced
+    // sections: with `-C link-dead-code`, such a binary fails to link on
+    // `_embassy_time_now` and `_embassy_time_schedule_wake`.
+    #[cfg(feature = "platform-tokio")]
+    static SLEEP_FN: std::sync::OnceLock<SleepFn> = std::sync::OnceLock::new();
+
+    #[cfg(feature = "platform-tokio")]
+    fn sleep(dur: core::time::Duration) -> core::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(embassy_time::Timer::after(
+            embassy_time::Duration::from_micros(dur.as_micros().min(u64::MAX as u128) as u64),
+        ))
+    }
+
+    #[cfg(feature = "platform-tokio")]
+    pub(crate) fn sleep_fn() -> Option<SleepFn> {
+        SLEEP_FN.get().copied()
+    }
+
+    #[cfg(feature = "platform-tokio")]
+    pub(crate) fn spawn_fn() -> Option<SpawnFn> {
+        let ptr = SPAWN_FN.load(Ordering::Acquire);
+        // SAFETY: `ptr` was set from a leaked `SpawnFn` and never cleared.
+        (!ptr.is_null()).then(|| unsafe { *ptr })
+    }
+
     /// Internal shared Notify channel (Signal's `()` semantics match tokio
     /// Notify's waiter wakeup).
+    #[cfg(not(feature = "platform-tokio"))]
     #[derive(Clone)]
     pub struct Notify {
         signal: Arc<Signal<CriticalSectionRawMutex, ()>>,
     }
 
+    #[cfg(not(feature = "platform-tokio"))]
     impl Notify {
         pub fn new() -> Self {
             Self {
@@ -162,6 +252,7 @@ pub mod embassy_impl {
         }
     }
 
+    #[cfg(not(feature = "platform-tokio"))]
     impl Default for Notify {
         fn default() -> Self {
             Self::new()
@@ -170,6 +261,7 @@ pub mod embassy_impl {
 
     /// Waits inside the executor context until the spawn function is injected
     /// (briefly enters a critical section internally).
+    #[cfg(not(feature = "platform-tokio"))]
     pub(crate) fn with_spawn_fn<R>(f: impl FnOnce(SpawnFn) -> R) -> R {
         critical_section::with(|_| {
             let ptr = SPAWN_FN.load(Ordering::Acquire);
@@ -179,8 +271,10 @@ pub mod embassy_impl {
     }
 }
 
+#[cfg(feature = "platform-embassy")]
+pub use embassy_impl::set_spawn_fn;
 #[cfg(all(feature = "platform-embassy", not(feature = "platform-tokio")))]
-pub use embassy_impl::{set_spawn_fn, Notify as EmbassyNotify};
+pub use embassy_impl::Notify as EmbassyNotify;
 #[cfg(all(feature = "platform-embassy", not(feature = "platform-tokio")))]
 pub use mpsc::bounded::{Receiver as BoundedReceiver, Sender as BoundedSender};
 #[cfg(all(feature = "platform-embassy", not(feature = "platform-tokio")))]

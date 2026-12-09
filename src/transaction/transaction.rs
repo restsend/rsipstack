@@ -70,7 +70,7 @@ pub enum TransactionEvent {
 pub fn transaction_event_sender_noop() -> TransactionEventSender {
     #[cfg_attr(not(feature = "platform-tokio"), allow(unused_mut))]
     let (tx, mut rx) = unbounded_channel::<TransactionEvent>();
-    crate::platform::spawn(async move {
+    crate::platform::spawn_detached(async move {
         while let Some(_ev) = rx.recv().await {
             // drop
         }

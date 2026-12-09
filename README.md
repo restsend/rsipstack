@@ -34,6 +34,11 @@ cargo check --no-default-features --features platform-embassy
   rsipstack::platform::set_spawn_fn(|fut| spawner.spawn(fut).ok());
   ```
 
+- Both backends compile when both features are on, e.g., when Cargo unifies
+  features across a workspace that builds a tokio application and an embassy
+  firmware's host tests. A process runs the stack on tokio until it calls
+  `set_spawn_fn`, which moves the stack onto the embassy runtime.
+
 - Concurrent waits use the backend-agnostic `select2` / `select3` helpers
   instead of `tokio::select!`.
 - **SIPS (SIP over TLS, client role)** goes through the

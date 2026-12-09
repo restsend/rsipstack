@@ -1,4 +1,6 @@
-//! Randomness seam (no_std only).
+//! Randomness seam for the embassy backend.
+//!
+//! Builds with `std` draw from `rand` and ignore the installed function.
 //!
 //! The embassy backend otherwise derives Call-IDs / tags / branches from a
 //! fixed-seed xorshift, so every boot repeats the same values; the embedder
