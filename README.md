@@ -37,7 +37,8 @@ cargo check --no-default-features --features platform-embassy
 - Both backends compile when both features are on, e.g., when Cargo unifies
   features across a workspace that builds a tokio application and an embassy
   firmware's host tests. A process runs the stack on tokio until it calls
-  `set_spawn_fn`, which moves the stack onto the embassy runtime.
+  `set_spawn_fn`, which moves the stack onto the embassy runtime. There,
+  use `DialogLayer::do_invite_future` in place of `do_invite_async`.
 
 - Concurrent waits use the backend-agnostic `select2` / `select3` helpers
   instead of `tokio::select!`.

@@ -17,7 +17,8 @@
 //! function, its timers onto embassy-time, and its dialing and default DNS
 //! resolution onto the embassy seams. The public [`spawn`],
 //! [`spawn_with_result`], and [`timeout`] keep their tokio signatures and
-//! need a tokio runtime.
+//! need a tokio runtime. `DialogLayer::do_invite_async` returns an error on
+//! the embassy runtime; use `DialogLayer::do_invite_future` there.
 //!
 //! Deliberate differences:
 //! - `spawn` on the embassy backend goes through an **injected function

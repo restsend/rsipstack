@@ -795,11 +795,41 @@ impl DialogLayer {
     /// on the `state_sender` channel and call `remove_dialog` when received.
     /// Failure to do so will keep the dialog in the registry and cause a
     /// memory leak.
+    ///
+    /// With both backends compiled in, this fails after
+    /// [`set_spawn_fn`](crate::platform::set_spawn_fn), since the embassy
+    /// runtime cannot provide a tokio `JoinHandle`; use
+    /// [`DialogLayer::do_invite_future`] there.
     pub fn do_invite_async(
         self: &Arc<Self>,
         opt: InviteOption,
         state_sender: DialogStateSender,
     ) -> Result<(InviteDialog, crate::platform::JoinHandle<InviteAsyncResult>)> {
+        #[cfg(all(feature = "platform-tokio", feature = "platform-embassy"))]
+        if crate::platform::embassy_runtime() {
+            return Err(crate::Error::Error(
+                "do_invite_async is unavailable on the embassy runtime; use do_invite_future"
+                    .into(),
+            ));
+        }
+        let (dialog, invite) = self.do_invite_future(opt, state_sender)?;
+        Ok((dialog, crate::platform::spawn_with_result(invite)))
+    }
+
+    /// Like [`DialogLayer::do_invite_async`], but returns the INVITE as a
+    /// future for the caller to poll, instead of spawning it. The stack's
+    /// tasks and timers still run on the runtime the stack runs on.
+    ///
+    /// The INVITE is sent only when the future is polled, and dropping the
+    /// future abandons the INVITE as aborting the task does.
+    pub fn do_invite_future(
+        self: &Arc<Self>,
+        opt: InviteOption,
+        state_sender: DialogStateSender,
+    ) -> Result<(
+        InviteDialog,
+        impl core::future::Future<Output = InviteAsyncResult> + Send + 'static,
+    )> {
         let (dialog, tx) = self.create_client_invite_dialog(opt, state_sender)?;
         let id0 = dialog.id();
 
@@ -811,8 +841,8 @@ impl DialogLayer {
         let inner = self.inner.clone();
         let dialog_clone = dialog.clone();
 
-        // Own the guard before spawning so an abort before the first poll
-        // also removes the early registry entry.
+        // Own the guard outside the future so dropping it before the first
+        // poll also removes the early registry entry.
         let mut guard = DialogGuardForUnconfirmed {
             dialog_layer_inner: inner.clone(),
             id: id0.clone(),
@@ -821,8 +851,8 @@ impl DialogLayer {
             dialog: Some(dialog_clone.clone()),
         };
 
-        // 2) run invite in background, keep registry updated like do_invite()
-        let handle = crate::platform::spawn_with_result(async move {
+        // 2) run invite, keep registry updated like do_invite()
+        let invite = async move {
             guard.started = true;
             let invite_tx = guard
                 .invite_tx
@@ -876,9 +906,9 @@ impl DialogLayer {
             }
 
             r
-        });
+        };
 
-        Ok((dialog, handle))
+        Ok((dialog, invite))
     }
 
     pub fn create_client_invite_dialog(
