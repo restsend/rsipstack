@@ -334,3 +334,109 @@ async fn lifecycle_uas_send_completion_after_bye_still_reports_answer() -> crate
     task.abort();
     Ok(())
 }
+
+/// Pause accept() exactly when the 200 wakes its transaction. While the
+/// sender is parked, the transaction writes the 200 and the peer sends ACK.
+struct HoldAtEnqueue {
+    dialog: InviteDialog,
+    queued: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
+    ack_sent: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl std::task::Wake for HoldAtEnqueue {
+    fn wake(self: Arc<Self>) {
+        let queued = self.queued.lock().unwrap().take().unwrap();
+        // A reader at the enqueue boundary must either block on the state
+        // lock or already see WaitAck. Record this before letting the TU run.
+        let serialized = self
+            .dialog
+            .inner
+            .state
+            .try_lock()
+            .is_none_or(|s| s.waiting_ack());
+        queued.send(serialized).unwrap();
+        self.ack_sent
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waitack_fast_ack_at_200_enqueue_keeps_sdp() -> crate::Result<()> {
+    use crate::sip::{Header, Response, StatusCode};
+    use crate::transaction::transaction::TransactionEvent;
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    const ANSWER: &[u8] = b"v=0\r\no=uac 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 4000 RTP/AVP 0\r\n";
+    let token = CancellationToken::new();
+    let (dialog, mut tx, mut states, peer) = incoming_invite(&token).await?;
+    dialog.ringing(None, None)?;
+    let TransactionEvent::Respond(ringing) = tx.tu_receiver.try_recv().unwrap() else {
+        panic!("expected 180");
+    };
+    tx.respond(ringing).await?;
+    assert!(matches!(states.try_recv(), Ok(DialogState::Early(..))));
+
+    let (queued, at_enqueue) = tokio::sync::oneshot::channel();
+    let (sent, ack_sent) = std::sync::mpsc::sync_channel(1);
+    let invite = tx.original.clone();
+    let endpoint = tx.endpoint_inner.clone();
+    let mut handler = dialog.clone();
+    let mut handling = std::pin::pin!(handler.handle(&mut tx));
+    let waker = Waker::from(Arc::new(HoldAtEnqueue {
+        dialog: dialog.clone(),
+        queued: std::sync::Mutex::new(Some(queued)),
+        ack_sent: std::sync::Mutex::new(ack_sent),
+    }));
+    assert!(handling
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending());
+    let accepting = dialog.clone();
+    let accept =
+        tokio::task::spawn_blocking(move || accepting.accept(None, Some(b"offer".to_vec())));
+    let serialized = tokio::time::timeout(Duration::from_secs(3), at_enqueue)
+        .await
+        .unwrap()
+        .unwrap();
+    let peer_task = tokio::spawn(async move {
+        let mut buf = [0; 4096];
+        loop {
+            let (n, from) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+                .await
+                .unwrap()?;
+            let response = Response::try_from(std::str::from_utf8(&buf[..n]).unwrap())?;
+            if response.status_code == StatusCode::OK {
+                let mut ack = endpoint.make_ack(&invite, &response)?;
+                ack.body = ANSWER.to_vec();
+                ack.headers
+                    .unique_push(Header::ContentType("application/sdp".into()));
+                ack.headers
+                    .unique_push(Header::ContentLength((ANSWER.len() as u32).into()));
+                peer.send_to(&ack.to_bytes(), from).await?;
+                sent.send(()).unwrap();
+                return Ok::<(), crate::Error>(());
+            }
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        handling.await?;
+        peer_task.await.unwrap()?;
+        accept.await.unwrap()
+    })
+    .await
+    .expect("the initial handler accepts the peer's immediate ACK")?;
+    assert!(
+        serialized,
+        "the 200 was visible while the dialog was still Early"
+    );
+    assert!(states.try_recv().unwrap().waiting_ack());
+    assert!(states.try_recv().unwrap().is_confirmed());
+    assert!(states.try_recv().is_err());
+    assert_eq!(dialog.last_remote_ack().unwrap().body, ANSWER);
+    token.cancel();
+    Ok(())
+}

@@ -101,11 +101,35 @@ impl Peer {
             }
         }
     }
+
+    /// Wait for the final response, of any class, to `cseq`/`method`.
+    async fn recv_final(&self, cseq: u32, method: Method) -> Response {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let (len, _) =
+                tokio::time::timeout(Duration::from_secs(2), self.socket.recv_from(&mut buf))
+                    .await
+                    .expect("timeout waiting for a final response")
+                    .unwrap();
+            if let Ok(SipMessage::Response(resp)) =
+                SipMessage::try_from(std::str::from_utf8(&buf[..len]).unwrap())
+            {
+                let cseq_header = resp.cseq_header().unwrap();
+                if cseq_header.seq().unwrap() == cseq
+                    && cseq_header.method().unwrap() == method
+                    && resp.status_code.code() >= 200
+                {
+                    return resp;
+                }
+            }
+        }
+    }
 }
 
 struct Uas {
     states: DialogStateReceiver,
     dialogs: tokio::sync::mpsc::UnboundedReceiver<InviteDialog>,
+    completed: tokio::sync::mpsc::UnboundedReceiver<Method>,
 }
 
 async fn setup(token: &CancellationToken) -> crate::Result<(Uas, Peer)> {
@@ -134,6 +158,7 @@ async fn setup(token: &CancellationToken) -> crate::Result<(Uas, Peer)> {
     // out-of-dialog INVITE creates a server dialog.
     let (state_sender, states) = unbounded_channel();
     let (dialog_sender, dialogs) = unbounded_channel();
+    let (done, completed) = unbounded_channel();
     let layer = dialog_layer.clone();
     tokio::spawn(async move {
         while let Some(mut tx) = incoming.recv().await {
@@ -150,8 +175,10 @@ async fn setup(token: &CancellationToken) -> crate::Result<(Uas, Peer)> {
                 None
             };
             if let Some(mut dialog) = dialog {
+                let done = done.clone();
                 tokio::spawn(async move {
-                    let _ = dialog.handle(&mut tx).await;
+                    dialog.handle(&mut tx).await.unwrap();
+                    let _ = done.send(tx.original.method.clone());
                 });
             }
         }
@@ -161,7 +188,14 @@ async fn setup(token: &CancellationToken) -> crate::Result<(Uas, Peer)> {
         socket: UdpSocket::bind("127.0.0.1:0").await?,
         uas,
     };
-    Ok((Uas { states, dialogs }, peer))
+    Ok((
+        Uas {
+            states,
+            dialogs,
+            completed,
+        },
+        peer,
+    ))
 }
 
 async fn next_state(rx: &mut DialogStateReceiver) -> DialogState {
@@ -171,8 +205,19 @@ async fn next_state(rx: &mut DialogStateReceiver) -> DialogState {
         .expect("state channel closed")
 }
 
+/// Wait until one of the UAS loop's request handlers returns.
+async fn next_completed(uas: &mut Uas) -> Method {
+    tokio::time::timeout(Duration::from_secs(2), uas.completed.recv())
+        .await
+        .expect("timeout waiting for a request handler to return")
+        .expect("completion channel closed")
+}
+
 /// Receive state events, skipping everything that is not `wanted`.
-async fn next_matching(rx: &mut DialogStateReceiver, wanted: impl Fn(&DialogState) -> bool) -> DialogState {
+async fn next_matching(
+    rx: &mut DialogStateReceiver,
+    wanted: impl Fn(&DialogState) -> bool,
+) -> DialogState {
     loop {
         let state = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
@@ -186,10 +231,7 @@ async fn next_matching(rx: &mut DialogStateReceiver, wanted: impl Fn(&DialogStat
 
 /// INVITE → 200 (offer in the 2xx), then deliberately withhold the ACK.
 /// Returns the dialog parked in WaitAck together with the To tag.
-async fn establish_waitack(
-    uas: &mut Uas,
-    peer: &Peer,
-) -> crate::Result<(InviteDialog, String)> {
+async fn establish_waitack(uas: &mut Uas, peer: &Peer) -> crate::Result<(InviteDialog, String)> {
     peer.send_request(Method::Invite, 1, "z9hG4bK-invite-1", None, None, None)
         .await;
     let dialog = tokio::time::timeout(Duration::from_secs(2), uas.dialogs.recv())
@@ -251,16 +293,11 @@ async fn info_during_waitack_reaches_tu_and_answers_200() -> crate::Result<()> {
             crate::sip::StatusCode::OK,
             "INFO must be answered 200 while the dialog is in WaitAck"
         );
+        assert_eq!(next_completed(&mut uas).await, Method::Info);
     }
 
-    // Serving the INFOs restores the dialog lifecycle to Confirmed
-    // (return_to_confirmed runs after the TU answers) — the WaitAck wedge
-    // is unwound and a late ACK is absorbed harmlessly afterwards.
-    assert!(
-        matches!(dialog.state(), DialogState::Confirmed(..)),
-        "serving in-dialog requests must unwedge the WaitAck state machine, got {:?}",
-        dialog.state()
-    );
+    assert!(dialog.state().waiting_ack());
+    assert!(dialog.last_remote_ack().is_none());
 
     token.cancel();
     Ok(())
@@ -292,25 +329,149 @@ async fn late_ack_after_waitack_service_confirms_dialog() -> crate::Result<()> {
         other => panic!("expected DialogState::Info, got {other:?}"),
     }
     peer.recv_response(2, "INFO").await;
+    assert_eq!(next_completed(&mut uas).await, Method::Info);
 
-    // Now the delayed ACK arrives: the dialog must confirm.
+    assert!(dialog.state().waiting_ack());
     peer.send_request(Method::Ack, 1, "z9hG4bK-ack-1", Some(&to_tag), None, None)
         .await;
-    let confirmed = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let state = next_state(&mut uas.states).await;
-            if matches!(state, DialogState::Confirmed(..)) {
-                break;
-            }
-        }
+    assert!(matches!(
+        next_state(&mut uas.states).await,
+        DialogState::Confirmed(..)
+    ));
+    assert!(dialog.last_remote_ack().is_some());
+
+    token.cancel();
+    Ok(())
+}
+
+/// A re-INVITE that arrives while the initial 200 waits for its ACK is
+/// answered 491 on its own transaction (RFC 5407 sections 3.1.4 and 3.1.5).
+/// The initial INVITE transaction still takes the ACK.
+#[tokio::test]
+async fn reinvite_during_waitack_is_answered_491() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let (mut uas, peer) = setup(&token).await?;
+    let (dialog, tag) = establish_waitack(&mut uas, &peer).await?;
+
+    peer.send_request(
+        Method::Invite,
+        2,
+        "z9hG4bK-reinvite-2",
+        Some(&tag),
+        Some("application/sdp"),
+        Some(OFFER),
+    )
+    .await;
+    let response = peer.recv_final(2, Method::Invite).await;
+    assert_eq!(response.status_code, crate::sip::StatusCode::RequestPending);
+    peer.send_request(Method::Ack, 2, "z9hG4bK-reinvite-2", Some(&tag), None, None)
+        .await;
+    assert_eq!(next_completed(&mut uas).await, Method::Invite);
+    assert!(dialog.state().waiting_ack());
+
+    peer.send_request(Method::Ack, 1, "z9hG4bK-ack-1", Some(&tag), None, None)
+        .await;
+    let state = next_matching(&mut uas.states, |s| {
+        matches!(s, DialogState::Confirmed(..) | DialogState::Terminated(..))
     })
     .await;
-    assert!(
-        confirmed.is_ok(),
-        "a late ACK must confirm the dialog even after WaitAck serviced in-dialog requests"
-    );
-    assert!(matches!(dialog.state(), DialogState::Confirmed(..)));
+    let DialogState::Confirmed(_, invite_response) = state else {
+        panic!("the initial ACK must confirm the call, got {state}");
+    };
+    assert_eq!(invite_response.cseq_header()?.seq()?, 1);
+    assert_eq!(dialog.last_remote_ack().unwrap().cseq_header()?.seq()?, 1);
 
+    token.cancel();
+    Ok(())
+}
+
+/// The application can hold an INFO handle across the initial ACK. Wait for
+/// both handlers to return before checking the state and its notification queue.
+#[tokio::test]
+async fn waitack_request_spanning_ack_confirms_once() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let (mut uas, peer) = setup(&token).await?;
+    let (dialog, tag) = establish_waitack(&mut uas, &peer).await?;
+    peer.send_request(Method::Info, 2, "z9hG4bK-info", Some(&tag), None, None)
+        .await;
+    let DialogState::Info(_, _, handle) =
+        next_matching(&mut uas.states, |s| matches!(s, DialogState::Info(..))).await
+    else {
+        panic!("expected INFO");
+    };
+    peer.send_request(Method::Ack, 1, "z9hG4bK-ack", Some(&tag), None, None)
+        .await;
+    let DialogState::Confirmed(_, invite_response) = next_state(&mut uas.states).await else {
+        panic!("the initial ACK must confirm the call");
+    };
+    handle.reply(crate::sip::StatusCode::OK).await?;
+    peer.recv_response(2, "INFO").await;
+    let finished = tokio::time::timeout(Duration::from_secs(2), async {
+        [
+            uas.completed.recv().await.unwrap(),
+            uas.completed.recv().await.unwrap(),
+        ]
+    })
+    .await
+    .expect("INVITE and INFO handlers complete");
+    assert!(finished.contains(&Method::Invite) && finished.contains(&Method::Info));
+    assert!(
+        uas.states.try_recv().is_err(),
+        "a second Confirmed was published"
+    );
+    assert_eq!(invite_response.cseq_header()?.method()?, Method::Invite);
+    assert!(matches!(dialog.state(), DialogState::Confirmed(_, r) if r == invite_response));
+    token.cancel();
+    Ok(())
+}
+
+#[tokio::test]
+async fn waitack_early_request_completion_preserves_ringing() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let (mut uas, peer) = setup(&token).await?;
+    peer.send_request(Method::Invite, 1, "z9hG4bK-early", None, None, None)
+        .await;
+    let dialog = tokio::time::timeout(Duration::from_secs(2), uas.dialogs.recv())
+        .await
+        .expect("initial INVITE")
+        .unwrap();
+    dialog.ringing(None, None)?;
+    next_matching(&mut uas.states, |s| matches!(s, DialogState::Early(..))).await;
+    let tag = dialog.id().local_tag;
+    for (cseq, method) in (2..).zip([Method::Info, Method::Message, Method::Refer, Method::Notify])
+    {
+        peer.send_request(
+            method.clone(),
+            cseq,
+            &format!("z9hG4bK-early-{cseq}"),
+            Some(&tag),
+            None,
+            None,
+        )
+        .await;
+        let (event, handle) = match next_state(&mut uas.states).await {
+            DialogState::Info(_, req, h)
+            | DialogState::Message(_, req, h)
+            | DialogState::Refer(_, req, h)
+            | DialogState::Notify(_, req, h) => (req, h),
+            other => panic!("expected {method} event, got {other}"),
+        };
+        assert_eq!(event.method, method);
+        assert!(matches!(dialog.state(), DialogState::Early(..)));
+        handle.reply(crate::sip::StatusCode::OK).await?;
+        peer.recv_response(cseq, &method.to_string()).await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), uas.completed.recv())
+                .await
+                .unwrap(),
+            Some(method)
+        );
+        assert!(matches!(dialog.state(), DialogState::Early(..)));
+        assert!(uas.states.try_recv().is_err());
+    }
+    dialog.accept(None, Some(OFFER.as_bytes().to_vec()))?;
+    peer.recv_response(1, "INVITE").await;
+    assert!(next_state(&mut uas.states).await.waiting_ack());
     token.cancel();
     Ok(())
 }

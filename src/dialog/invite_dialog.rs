@@ -130,9 +130,6 @@ impl InviteDialog {
         if self.role() != TransactionRole::Server {
             return Ok(());
         }
-        if !self.inner.can_cancel() {
-            return Ok(());
-        }
         debug!(id = %self.id(), "sending ringing response");
         let resp = self.inner.make_response(
             &self.initial_request(),
@@ -144,11 +141,7 @@ impl InviteDialog {
             headers,
             body,
         );
-        self.inner
-            .tu_sender
-            .send(TransactionEvent::Respond(resp.clone()))?;
-        self.inner.transition(DialogState::Early(self.id(), resp));
-        Ok(())
+        self.inner.respond_to_initial_invite(resp)
     }
 
     /// Accept the incoming INVITE with a `200 OK`.
@@ -160,11 +153,7 @@ impl InviteDialog {
         let resp = self
             .inner
             .make_response(&self.initial_request(), StatusCode::OK, headers, body);
-        self.inner
-            .tu_sender
-            .send(TransactionEvent::Respond(resp.clone()))?;
-        self.inner.transition(DialogState::WaitAck(self.id(), resp));
-        Ok(())
+        self.inner.respond_to_initial_invite(resp)
     }
 
     /// Accept the incoming INVITE with a NAT-aware public Contact header.
@@ -904,6 +893,22 @@ impl InviteDialog {
             self.inner.observe_peer_session_uuid(peer_uuid);
         }
 
+        // accept() may run before this task, and another request can already
+        // have advanced the remote CSeq. The original transaction owns both
+        // the 200's ACK and its timer, independently of the current state.
+        if self.role() == TransactionRole::Server
+            && tx.original.method == Method::Invite
+            && (tx
+                .initial_dialog
+                .lock()
+                .as_ref()
+                .is_some_and(|owner| core::ptr::eq(owner.as_ptr(), Arc::as_ptr(&self.inner)))
+                || tx.original.to_header()?.tag()?.is_none())
+        {
+            self.inner.reserve_invite(tx)?;
+            return self.handle_invite(tx).await;
+        }
+
         let cseq = tx.original.cseq_header()?.seq()?;
         // ACK and CANCEL reuse their INVITE's CSeq and are matched by the
         // transaction layer. Neither participates in the dialog sequence.
@@ -1014,13 +1019,15 @@ impl InviteDialog {
             }
         }
 
-        if !self.admit_incoming_invite(tx).await? {
+        // Before a final response, keep the normal overlap admission (500
+        // with Retry-After). After the 200, reject a new INVITE on its own
+        // transaction even if the initial transaction is still sending it.
+        if !self.inner.waiting_ack() && !self.admit_incoming_invite(tx).await? {
             return Ok(());
         }
-        // Not confirmed — only the UAS side drives the INVITE transaction here.
         if self.role() == TransactionRole::Server {
             match tx.original.method {
-                Method::Invite => return self.handle_invite(tx).await,
+                Method::Invite => return tx.reply(StatusCode::RequestPending).await,
                 Method::PRack => return self.handle_prack(tx).await,
                 Method::Ack => {
                     self.inner.tu_sender.send(TransactionEvent::Received(
@@ -1098,19 +1105,7 @@ impl InviteDialog {
         let (handle, rx) = TransactionHandle::new();
         self.inner
             .transition(DialogState::Info(self.id(), tx.original.clone(), handle));
-        let result = self.inner.process_transaction_handle(tx, rx).await;
-        self.return_to_confirmed(tx);
-        result
-    }
-
-    /// Restore confirmation after the mid-dialog handlers that use this helper.
-    /// REFER is delivered as an event without leaving Confirmed and does not
-    /// need another confirmation event after its response.
-    fn return_to_confirmed(&self, tx: &Transaction) {
-        self.inner.transition(DialogState::Confirmed(
-            self.id(),
-            tx.last_response.clone().unwrap_or_default(),
-        ));
+        self.inner.process_transaction_handle(tx, rx).await
     }
 
     async fn handle_prack(&mut self, tx: &mut Transaction) -> Result<()> {
@@ -1166,12 +1161,7 @@ impl InviteDialog {
         self.inner
             .transition(DialogState::Refer(self.id(), tx.original.clone(), handle));
 
-        // RFC 3515: the REFER was answered (usually 202) and the dialog must
-        // go back to Confirmed — the implicit subscription's NOTIFYs are
-        // in-dialog requests that need the confirmed dialog.
-        let result = self.inner.process_transaction_handle(tx, rx).await;
-        self.return_to_confirmed(tx);
-        result
+        self.inner.process_transaction_handle(tx, rx).await
     }
 
     async fn handle_message(&mut self, tx: &mut Transaction) -> Result<()> {
@@ -1180,9 +1170,7 @@ impl InviteDialog {
         self.inner
             .transition(DialogState::Message(self.id(), tx.original.clone(), handle));
 
-        let result = self.inner.process_transaction_handle(tx, rx).await;
-        self.return_to_confirmed(tx);
-        result
+        self.inner.process_transaction_handle(tx, rx).await
     }
 
     async fn handle_notify(&mut self, tx: &mut Transaction) -> Result<()> {
@@ -1191,9 +1179,7 @@ impl InviteDialog {
         self.inner
             .transition(DialogState::Notify(self.id(), tx.original.clone(), handle));
 
-        let result = self.inner.process_transaction_handle(tx, rx).await;
-        self.return_to_confirmed(tx);
-        result
+        self.inner.process_transaction_handle(tx, rx).await
     }
 
     async fn handle_reinvite(&mut self, tx: &mut Transaction) -> Result<()> {
@@ -1214,15 +1200,8 @@ impl InviteDialog {
                 match msg {
                     SipMessage::Request(req) => match req.method {
                         Method::Ack => {
-                            if self.inner.is_terminated() {
-                                break;
-                            }
                             debug!(id = %self.id(), "received ack {}", req.uri);
-                            self.inner.remote_ack.lock().replace(req);
-                            self.inner.transition(DialogState::Confirmed(
-                                self.id(),
-                                tx.last_response.clone().unwrap_or_default(),
-                            ));
+                            self.inner.confirm_initial_ack(req);
                             break;
                         }
                         Method::Cancel => {
