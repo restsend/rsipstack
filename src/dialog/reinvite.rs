@@ -140,19 +140,14 @@ impl InviteDialog {
             ));
         }
         let inner = self.inner.clone();
-        let task =
-            crate::platform::spawn_with_result(
-                async move { inner.do_reinvite(request, options).await },
-            );
-        #[cfg(feature = "platform-tokio")]
-        {
-            task.await
-                .map_err(|error| crate::Error::Error(error.to_string()))?
-        }
-        #[cfg(not(feature = "platform-tokio"))]
-        {
-            task.await
-        }
+        #[cfg_attr(not(feature = "platform-tokio"), allow(unused_mut))]
+        let (tx, mut rx) = crate::platform::mpsc::channel(1);
+        crate::platform::spawn_detached(async move {
+            let _ = tx.try_send(inner.do_reinvite(request, options).await);
+        });
+        rx.recv()
+            .await
+            .ok_or_else(|| crate::Error::Error("re-INVITE task ended without a result".into()))?
     }
 }
 
@@ -256,7 +251,7 @@ impl RequestCancellation {
             let connection = tx.connection.clone();
             let ready = watch.provisional.clone();
             let finished = watch.finished.clone();
-            crate::platform::spawn(async move {
+            crate::platform::spawn_detached(async move {
                 use crate::platform::{select2, Either};
                 if matches!(
                     select2(

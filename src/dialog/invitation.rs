@@ -184,7 +184,7 @@ impl Drop for DialogGuard {
             Some(dlg) => dlg,
             None => return,
         };
-        let _handle = crate::platform::spawn(async move {
+        crate::platform::spawn_detached(async move {
             if let Err(e) = dlg.hangup().await {
                 info!(id = %dlg.id(), error = %e, "failed to hangup dialog");
             }
@@ -251,7 +251,7 @@ impl Drop for DialogGuardForUnconfirmed {
                 };
 
                 debug!(%self.id, "unconfirmed dialog dropped, cancelling it");
-                let _handle = crate::platform::spawn(async move {
+                crate::platform::spawn_detached(async move {
                     if calling {
                         invite_tx.stop_retransmissions();
                         let window = invite_tx.endpoint_inner.option.t1x64;
@@ -272,7 +272,7 @@ impl Drop for DialogGuardForUnconfirmed {
                     // CANCEL is a separate transaction. Keep driving it to its
                     // own response or timeout even if the INVITE finishes first.
                     let cancel_dialog = client_dialog.clone();
-                    let _handle = crate::platform::spawn(async move {
+                    crate::platform::spawn_detached(async move {
                         if let Err(e) = cancel_dialog.send_cancel().await {
                             warn!(id = %cancel_dialog.id(), error = %e, "dialog cancel failed");
                         }
@@ -313,7 +313,7 @@ impl Drop for DialogGuardForUnconfirmed {
                     %confirmed_id,
                     "confirmed invite dropped before completion; finishing ACK + BYE"
                 );
-                let _handle = crate::platform::spawn(async move {
+                crate::platform::spawn_detached(async move {
                     if let Some(mut tx) = invite_tx {
                         if tx.state == TransactionState::Accepted
                             && !tx.last_ack_sent()
@@ -364,7 +364,7 @@ async fn wait_response(
         }
         None
     };
-    crate::platform::timeout(limit, wait).await.ok().flatten()
+    crate::platform::timeout_opt(limit, wait).await.flatten()
 }
 
 /// End the session a 2xx to an abandoned INVITE established.
@@ -761,7 +761,7 @@ impl DialogLayer {
                         if let Some(tx) = guard.invite_tx.take() {
                             let dlg = dialog.clone();
                             let confirmed_tag = new_dialog_id.remote_tag.clone();
-                            crate::platform::spawn(async move {
+                            crate::platform::spawn_detached(async move {
                                 dlg.drain_accepted(tx, &confirmed_tag).await;
                                 debug!(id = %new_dialog_id, "accepted transaction drained (Timer M expired)");
                             });
@@ -866,7 +866,7 @@ impl DialogLayer {
                         let confirmed_id = new_id.clone();
                         let confirmed_tag = new_id.remote_tag.clone();
                         let forked_dlg = dialog_clone.clone();
-                        crate::platform::spawn(async move {
+                        crate::platform::spawn_detached(async move {
                             forked_dlg.drain_accepted(tx, &confirmed_tag).await;
                             debug!(id = %confirmed_id, "accepted transaction drained (Timer M expired)");
                         });

@@ -21,7 +21,7 @@ use crate::{
         invite_usage::{InviteReservation, InviteUsage},
         key::{TransactionKey, TransactionRole},
         make_uuid_v4,
-        transaction::{Transaction, TransactionEventSender},
+        transaction::{Transaction, TransactionEvent, TransactionEventSender},
     },
     transport::{SipAddr, SipConnection},
     Result,
@@ -1609,9 +1609,9 @@ impl DialogInner {
                             };
                             // Keep the exact ACK (including SDP) until Timer M,
                             // including a rejecting answer followed by BYE.
-                            crate::platform::spawn(
-                                async move { while tx.receive().await.is_some() {} },
-                            );
+                            crate::platform::spawn_detached(async move {
+                                while tx.receive().await.is_some() {}
+                            });
                             if let Err(error) = answer {
                                 if !self.is_terminated() {
                                     let id = self.id.lock().clone();
@@ -2101,6 +2101,36 @@ impl DialogInner {
         self.transition_locked(&mut state, DialogState::Terminated(id, reason));
     }
 
+    /// Queue a provisional response or the initial 200 and publish its state
+    /// as one operation. The transaction may wake on another thread in send().
+    pub(super) fn respond_to_initial_invite(&self, response: Response) -> Result<()> {
+        let id = self.id.lock().clone();
+        let mut state = self.state.lock();
+        if !state.can_cancel() {
+            return Ok(());
+        }
+        self.tu_sender
+            .send(TransactionEvent::Respond(response.clone()))?;
+        let next = if response.status_code == StatusCode::OK {
+            DialogState::WaitAck(id, response)
+        } else {
+            DialogState::Early(id, response)
+        };
+        self.transition_locked(&mut state, next);
+        Ok(())
+    }
+
+    /// Only the initial INVITE transaction can supply this ACK. Publish the
+    /// answer before notifying observers, preserving the INVITE response.
+    pub(super) fn confirm_initial_ack(&self, ack: Request) {
+        let mut state = self.state.lock();
+        if let DialogState::WaitAck(id, response) = &*state {
+            let next = DialogState::Confirmed(id.clone(), response.clone());
+            self.remote_ack.lock().replace(ack);
+            self.transition_locked(&mut state, next);
+        }
+    }
+
     pub(super) fn terminate_from_remote_cancel(
         &self,
         id: DialogId,
@@ -2191,7 +2221,8 @@ impl DialogInner {
             | DialogState::Notify(_, _, _)
             | DialogState::Info(_, _, _)
             | DialogState::Options(_, _, _)
-            | DialogState::Refer(_, _, _) => {
+            | DialogState::Refer(_, _, _)
+            | DialogState::Message(_, _, _) => {
                 // Try to send state update, but don't fail if channel is closed
                 self.state_sender.send(state).ok();
                 return;
@@ -2234,7 +2265,7 @@ impl DialogInner {
         };
         let cseq = tx.original.cseq_header()?.seq()?;
         let timeout_duration = self.endpoint_inner.option.t1x64;
-        let result = crate::platform::timeout(timeout_duration, async {
+        let result = crate::platform::timeout_opt(timeout_duration, async {
             while let Some(cmd) = rx.recv().await {
                 match cmd {
                     TransactionCommand::Respond {
@@ -2273,8 +2304,8 @@ impl DialogInner {
         .await;
 
         match result {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) | Err(_) => {
+            Some(Ok(())) => Ok(()),
+            Some(Err(_)) | None => {
                 let id = self.id.lock().to_string();
                 warn!(
                     id,
