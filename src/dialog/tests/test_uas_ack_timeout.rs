@@ -514,6 +514,52 @@ async fn test_unacked_reinvite_2xx_ends_the_session() -> crate::Result<()> {
     Ok(())
 }
 
+/// Answering an in-dialog request while the 2xx waits for its ACK does not
+/// stand in for the ACK: if it never arrives, the session is still ended
+/// with a BYE after 64*T1.
+#[tokio::test]
+async fn test_request_answered_before_the_ack_keeps_the_ack_timeout() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let (mut states, mut dialogs, peer) = setup(&token, short_timers()).await?;
+
+    peer.send_request(Method::Invite, 1, None).await;
+    let dialog = tokio::time::timeout(Duration::from_secs(2), dialogs.recv())
+        .await
+        .expect("timeout waiting for the server dialog")
+        .unwrap();
+    let accepted = Instant::now();
+    dialog.accept(None, None)?;
+    let local_tag = dialog.id().local_tag;
+
+    // The peer never ACKs, but sends an INFO that the application answers.
+    peer.send_request(Method::Info, 2, Some(&local_tag)).await;
+    let handle = loop {
+        let state = tokio::time::timeout(Duration::from_secs(2), states.recv())
+            .await
+            .expect("timeout waiting for the INFO")
+            .expect("state channel closed");
+        if let DialogState::Info(_, _, handle) = state {
+            break handle;
+        }
+    };
+    handle.reply(crate::sip::StatusCode::OK).await?;
+
+    let messages = peer.collect(accepted + T1X64 * 2).await;
+    assert!(
+        matches!(
+            terminated_reason(&mut states),
+            Some(TerminatedReason::Timeout)
+        ),
+        "a 2xx without ACK must still time out after an INFO, state {}",
+        dialog.state()
+    );
+    let bye_at = bye_of_dialog(&messages, &local_tag);
+    assert!(bye_at - accepted >= T1X64 - T1);
+
+    token.cancel();
+    Ok(())
+}
+
 /// Wait for `Confirmed` and return the CSeq number of the 2xx it carries.
 async fn wait_confirmed(states: &mut DialogStateReceiver) -> u32 {
     loop {

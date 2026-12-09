@@ -23,7 +23,6 @@ impl Activity {
     pub(super) fn extra_confirmations(self) -> usize {
         match self {
             Self::PeerHoldResume => 2,
-            Self::PeerInfo => 1,
             _ => 0,
         }
     }
