@@ -191,3 +191,146 @@ async fn client_dialog_pracks_each_reliable_provisional() -> crate::Result<()> {
     token.cancel();
     Ok(())
 }
+
+/// RFC 3261 §12.1.2 / RFC 3262 §4: a reliable provisional response with
+/// Record-Route establishes the early dialog route set so PRACK routes through
+/// the proxy chain instead of directly to Contact, and a later provisional in
+/// the same early dialog without Record-Route does not erase that route set.
+#[tokio::test]
+async fn client_dialog_prack_uses_record_route_from_provisional() -> crate::Result<()> {
+    use crate::dialog::{dialog_layer::DialogLayer, invitation::InviteOption};
+    use crate::sip::prelude::HeadersExt;
+    use crate::transport::{udp::UdpConnection, TransportLayer};
+    use tokio::net::UdpSocket;
+    use tokio_util::sync::CancellationToken;
+
+    let token = CancellationToken::new();
+    let proxy = UdpSocket::bind("127.0.0.1:0").await?;
+    let proxy_addr = proxy.local_addr()?;
+    let transport_layer = TransportLayer::new(token.child_token());
+    let udp = UdpConnection::create_connection(
+        "127.0.0.1:0".parse().unwrap(),
+        None,
+        Some(token.child_token()),
+    )
+    .await?;
+    let uac_addr = udp.get_addr().addr.clone();
+    transport_layer.add_transport(udp.into());
+    let endpoint = crate::EndpointBuilder::new()
+        .with_transport_layer(transport_layer)
+        .with_cancel_token(token.child_token())
+        .build();
+    let inner = endpoint.inner.clone();
+    tokio::spawn(async move { inner.serve().await });
+    let layer = DialogLayer::new(endpoint.inner.clone());
+    let option = InviteOption {
+        caller: crate::sip::Uri::try_from("sip:alice@example.com")?,
+        callee: crate::sip::Uri::try_from(format!("sip:bob@{proxy_addr}").as_str())?,
+        contact: crate::sip::Uri::try_from(format!("sip:alice@{uac_addr}").as_str())?,
+        support_prack: true,
+        ..Default::default()
+    };
+    let (state_sender, _states) = unbounded_channel();
+    let invite = tokio::spawn(async move { layer.do_invite(option, state_sender).await });
+
+    async fn recv(sock: &UdpSocket, method: Method) -> (Request, std::net::SocketAddr) {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let (len, from) = timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("timeout waiting for {method}"))
+                .unwrap();
+            let text = std::str::from_utf8(&buf[..len]).unwrap();
+            if let Ok(SipMessage::Request(req)) = SipMessage::try_from(text) {
+                if req.method == method {
+                    return (req, from);
+                }
+            }
+        }
+    }
+
+    let (inv, uac) = recv(&proxy, Method::Invite).await;
+    let to_base = inv
+        .to_header()?
+        .value()
+        .split(";tag=")
+        .next()
+        .unwrap()
+        .to_string();
+    // Contact points at an unreachable internal UAS address; PRACK must follow
+    // Record-Route back to `proxy_addr` with Request-URI set to the Contact.
+    let uas_contact = "sip:bob@198.51.100.77:5060";
+    let progress1 = format!(
+        "SIP/2.0 183 Session Progress\r\n\
+         Via: {}\r\n\
+         Record-Route: <sip:{proxy_addr};lr>\r\n\
+         From: {}\r\n\
+         To: {to_base};tag=uas-1\r\n\
+         Call-ID: {}\r\n\
+         CSeq: {}\r\n\
+         Contact: <{uas_contact}>\r\n\
+         Require: 100rel\r\n\
+         RSeq: 1\r\n\
+         Content-Length: 0\r\n\r\n",
+        inv.via_header()?.value(),
+        inv.from_header()?.value(),
+        inv.call_id_header()?.value(),
+        inv.cseq_header()?.value(),
+    );
+    proxy.send_to(progress1.as_bytes(), uac).await?;
+
+    let (prack1, from) = recv(&proxy, Method::PRack).await;
+    assert_eq!(prack1.uri.to_string(), uas_contact);
+    assert_eq!(
+        prack1
+            .route_header()
+            .expect("Route header on PRACK")
+            .value(),
+        format!("<sip:{proxy_addr};lr>")
+    );
+    assert_eq!(prack1.rack_value().map(|(r, _, _)| r), Some(1));
+    let prack1_ok = format!(
+        "SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
+        prack1.via_header()?.value(),
+        prack1.from_header()?.value(),
+        prack1.to_header()?.value(),
+        prack1.call_id_header()?.value(),
+        prack1.cseq_header()?.value(),
+    );
+    proxy.send_to(prack1_ok.as_bytes(), from).await?;
+
+    // A follow-up reliable 180 in the same early dialog that omits Record-Route
+    // must keep the early route set learned from the 183.
+    let ringing2 = format!(
+        "SIP/2.0 180 Ringing\r\n\
+         Via: {}\r\n\
+         From: {}\r\n\
+         To: {to_base};tag=uas-1\r\n\
+         Call-ID: {}\r\n\
+         CSeq: {}\r\n\
+         Contact: <{uas_contact}>\r\n\
+         Require: 100rel\r\n\
+         RSeq: 2\r\n\
+         Content-Length: 0\r\n\r\n",
+        inv.via_header()?.value(),
+        inv.from_header()?.value(),
+        inv.call_id_header()?.value(),
+        inv.cseq_header()?.value(),
+    );
+    proxy.send_to(ringing2.as_bytes(), uac).await?;
+
+    let (prack2, _) = recv(&proxy, Method::PRack).await;
+    assert_eq!(prack2.uri.to_string(), uas_contact);
+    assert_eq!(
+        prack2
+            .route_header()
+            .expect("Route header on second PRACK")
+            .value(),
+        format!("<sip:{proxy_addr};lr>")
+    );
+    assert_eq!(prack2.rack_value().map(|(r, _, _)| r), Some(2));
+
+    invite.abort();
+    token.cancel();
+    Ok(())
+}

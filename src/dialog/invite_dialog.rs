@@ -431,7 +431,17 @@ impl InviteDialog {
                         // the transition for a cancel() racing this one.
                         self.send_deferred_cancel();
                         if let Some(tag) = resp.to_header()?.tag()? {
+                            let tag_changed = self.id().remote_tag != tag.value();
                             self.inner.update_remote_tag(tag.value())?;
+                            // RFC 3261 §12.1.2 / RFC 3262 §4: establish (or refresh
+                            // when the To tag changes) the early dialog route set
+                            // from Record-Route so PRACK and early UPDATE traverse
+                            // the proxy chain. Keep an already-learned early route
+                            // set if a later provisional in the same early dialog
+                            // omits Record-Route.
+                            if tag_changed || !resp.record_route_headers().is_empty() {
+                                self.inner.update_route_set_from_response(&resp);
+                            }
                         }
                         let prack = if resp.header_contains_token("Require", "100rel") {
                             let guard = self.inner.outgoing.lock().await;
@@ -507,15 +517,6 @@ impl InviteDialog {
                         dialog_id = id;
                     }
                     match resp.status_code {
-                        StatusCode::Ringing | StatusCode::SessionProgress
-                            if resp
-                                .to_header()
-                                .ok()
-                                .and_then(|h| h.tag().ok().flatten())
-                                .is_some() =>
-                        {
-                            self.inner.update_route_set_from_response(&resp);
-                        }
                         _ if resp.status_code.kind() == StatusCodeKind::Successful => {
                             // Already established before the ACK. Never confirm
                             // again: an incoming BYE may have terminated it.
