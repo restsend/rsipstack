@@ -252,10 +252,11 @@ impl Drop for DialogGuardForUnconfirmed {
 
                 debug!(%self.id, "unconfirmed dialog dropped, cancelling it");
                 crate::platform::spawn_detached(async move {
+                    let mut first_provisional = None;
                     if calling {
                         invite_tx.stop_retransmissions();
                         let window = invite_tx.endpoint_inner.option.t1x64;
-                        let first = wait_response(&mut invite_tx, window, false).await;
+                        let first = wait_response(&mut invite_tx, window, false, None).await;
                         if !first
                             .as_ref()
                             .is_some_and(|r| r.status_code.kind() == StatusCodeKind::Provisional)
@@ -264,6 +265,7 @@ impl Drop for DialogGuardForUnconfirmed {
                             bye_if_2xx(&client_dialog, first).await;
                             return;
                         }
+                        first_provisional = first;
                     }
                     client_dialog.inner.record_invite_destination(&invite_tx);
                     let final_window = invite_tx.endpoint_inner.option.t1x64;
@@ -284,12 +286,19 @@ impl Drop for DialogGuardForUnconfirmed {
                         ));
                         debug!(id = %client_dialog.id(), "dialog terminated");
                     }
+                    if let Some(ref resp) = first_provisional {
+                        prack_if_reliable(&client_dialog, resp).await;
+                    }
 
                     // The callee may still answer after the CANCEL: keep the
                     // INVITE transaction until its final response (up to
                     // 64*T1) so a 2xx is ACKed, then end that session with a
-                    // BYE (RFC 3261 §9.1, §15).
-                    let final_response = wait_response(&mut invite_tx, final_window, true).await;
+                    // BYE (RFC 3261 §9.1, §15). Any reliable 18x arriving
+                    // before the final response is still PRACKed (RFC 3262 §4)
+                    // without blocking final-response handling.
+                    let final_response =
+                        wait_response(&mut invite_tx, final_window, true, Some(&client_dialog))
+                            .await;
                     // Closing the command channel terminates the dialog loop.
                     drop(invite_tx);
                     bye_if_2xx(&client_dialog, final_response).await;
@@ -347,18 +356,58 @@ impl Drop for DialogGuardForUnconfirmed {
     }
 }
 
+/// Send a non-blocking PRACK for a reliable provisional response (`Require: 100rel`)
+/// received while an abandoned INVITE is being cancelled (RFC 3262 §4).
+async fn prack_if_reliable(dialog: &InviteDialog, resp: &Response) {
+    if resp.status_code == crate::sip::StatusCode::Trying
+        || !resp.header_contains_token("Require", "100rel")
+    {
+        return;
+    }
+    let guard = dialog.inner.outgoing.lock().await;
+    if let Ok(Some(tag)) = resp.to_header().and_then(|to| to.tag()) {
+        let tag_changed = dialog.id().remote_tag != tag.value();
+        if let Err(e) = dialog.inner.update_remote_tag(tag.value()) {
+            warn!(
+                id = %dialog.id(),
+                error = %e,
+                "failed to update remote tag for reliable provisional after CANCEL"
+            );
+            return;
+        }
+        if tag_changed || !resp.record_route_headers().is_empty() {
+            dialog.inner.update_route_set_from_response(resp);
+        }
+    }
+    match dialog.inner.prepare_prack_request(resp) {
+        Ok(Some(prack)) => dialog.inner.spawn_prack_request(prack, guard).await,
+        Ok(None) => {}
+        Err(e) => {
+            warn!(
+                id = %dialog.id(),
+                error = %e,
+                "failed to prepare PRACK for reliable provisional after CANCEL"
+            );
+        }
+    }
+}
+
 /// Wait up to `limit` for the INVITE transaction's first response, or its
 /// first final one.
 async fn wait_response(
     invite_tx: &mut Transaction,
     limit: core::time::Duration,
     final_only: bool,
+    prack_dialog: Option<&InviteDialog>,
 ) -> Option<Response> {
     let wait = async {
         while let Some(msg) = invite_tx.receive().await {
             if let SipMessage::Response(resp) = msg {
                 if !final_only || resp.status_code.kind() != StatusCodeKind::Provisional {
                     return Some(resp);
+                }
+                if let Some(dialog) = prack_dialog {
+                    prack_if_reliable(dialog, &resp).await;
                 }
             }
         }

@@ -1039,3 +1039,184 @@ async fn early_update_dialog_is_available_before_prack_response() -> crate::Resu
     token.cancel();
     Ok(())
 }
+
+/// A dropped INVITE in Early that receives another reliable 183 (Require: 100rel)
+/// before the final response must still PRACK it (RFC 3262 §4).
+#[tokio::test]
+async fn test_dropped_invite_in_early_pracks_late_reliable_183() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let Uac {
+        dialog_layer,
+        mut option,
+        peer,
+    } = setup(&token).await?;
+    option.support_prack = true;
+    let wait = Duration::from_secs(2);
+    let (sender, mut states) = unbounded_channel();
+    let (_dialog, join) = dialog_layer.do_invite_async(option, sender)?;
+    let (inv, uac) = recv_request(&peer, Method::Invite, wait).await;
+    let invite_cseq = inv.cseq_header()?.seq()?;
+    let contact = format!("sip:bob@{}", peer.local_addr()?);
+
+    // First reliable 183 (RSeq: 1) establishes Early and is PRACKed normally.
+    let first_183 = response(&inv, 183, "Session Progress", &contact).replace(
+        "Content-Length: 0",
+        "Require: 100rel\r\nRSeq: 1\r\nContent-Length: 0",
+    );
+    peer.send_to(first_183.as_bytes(), uac).await?;
+    let (prack1, from1) = recv_request(&peer, Method::PRack, wait).await;
+    assert_eq!(prack1.rack_value(), Some((1, invite_cseq, Method::Invite)));
+    reply(&peer, from1, &prack1, 200, "OK").await;
+    wait_for_state(&mut states, "Early", wait, |s| {
+        matches!(s, DialogState::Early(..))
+    })
+    .await;
+
+    // Caller cancels by dropping the INVITE future.
+    join.abort();
+    let _ = join.await;
+    let (cancel, cancel_from) = recv_request(&peer, Method::Cancel, wait).await;
+
+    // A second reliable 183 (RSeq: 2) crosses CANCEL before 487 arrives.
+    let second_183 = response(&inv, 183, "Session Progress", &contact).replace(
+        "Content-Length: 0",
+        "Require: 100rel\r\nRSeq: 2\r\nContent-Length: 0",
+    );
+    peer.send_to(second_183.as_bytes(), uac).await?;
+    let (prack2, from2) = recv_request(&peer, Method::PRack, wait).await;
+    assert_eq!(prack2.rack_value(), Some((2, invite_cseq, Method::Invite)));
+    assert!(prack2.cseq_header()?.seq()? > prack1.cseq_header()?.seq()?);
+    reply(&peer, from2, &prack2, 200, "OK").await;
+
+    reply(&peer, cancel_from, &cancel, 200, "OK").await;
+    let terminated = response(&inv, 487, "Request Terminated", &contact);
+    peer.send_to(terminated.as_bytes(), uac).await?;
+
+    token.cancel();
+    Ok(())
+}
+
+/// A dropped INVITE in Calling whose first provisional is a reliable 183 must
+/// send CANCEL immediately, PRACK the 183, and still ACK + BYE a racing 200 OK
+/// even if the PRACK is never answered.
+#[tokio::test]
+async fn test_dropped_invite_in_calling_pracks_first_183_without_blocking_cancel_or_bye(
+) -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let Uac {
+        dialog_layer,
+        mut option,
+        peer,
+    } = setup(&token).await?;
+    option.support_prack = true;
+    let wait = Duration::from_secs(2);
+    let (sender, mut states) = unbounded_channel();
+    let (_dialog, join) = dialog_layer.do_invite_async(option, sender)?;
+    let (inv, uac) = recv_request(&peer, Method::Invite, wait).await;
+    let invite_cseq = inv.cseq_header()?.seq()?;
+    calling_id(&mut states).await;
+
+    // Drop the INVITE before any provisional arrives (Calling state).
+    join.abort();
+    let _ = join.await;
+
+    let contact = format!("sip:bob@{}", peer.local_addr()?);
+    let first_183 = response(&inv, 183, "Session Progress", &contact).replace(
+        "Content-Length: 0",
+        "Require: 100rel\r\nRSeq: 1\r\nContent-Length: 0",
+    );
+    peer.send_to(first_183.as_bytes(), uac).await?;
+
+    // Both CANCEL and PRACK arrive promptly; intentionally do NOT answer PRACK.
+    let mut buf = vec![0u8; 4096];
+    let (mut saw_cancel, mut saw_prack) = (false, false);
+    while !(saw_cancel && saw_prack) {
+        let (len, _) = tokio::time::timeout(wait, peer.recv_from(&mut buf))
+            .await
+            .unwrap_or_else(|_| panic!("CANCEL={saw_cancel}, PRACK={saw_prack}"))?;
+        if let Ok(SipMessage::Request(req)) = SipMessage::try_from(&buf[..len]) {
+            if req.method == Method::Cancel {
+                saw_cancel = true;
+            } else if req.method == Method::PRack {
+                assert_eq!(req.rack_value(), Some((1, invite_cseq, Method::Invite)));
+                assert_eq!(
+                    req.to_header()?.tag()?.as_ref().map(|t| t.value()),
+                    Some(PEER_TAG)
+                );
+                saw_prack = true;
+            }
+        }
+    }
+
+    // Peer answers 200 OK while PRACK remains unanswered: ACK + BYE must still
+    // run promptly without waiting for PRACK Timer F (64*T1).
+    let ok = response(&inv, 200, "OK", &contact);
+    peer.send_to(ok.as_bytes(), uac).await?;
+    let (mut saw_ack, mut saw_bye) = (false, false);
+    while !(saw_ack && saw_bye) {
+        let (len, from) = tokio::time::timeout(wait, peer.recv_from(&mut buf))
+            .await
+            .unwrap_or_else(|_| panic!("ACK={saw_ack}, BYE={saw_bye}"))?;
+        if let Ok(SipMessage::Request(req)) = SipMessage::try_from(&buf[..len]) {
+            if req.method == Method::Ack {
+                saw_ack = true;
+            } else if req.method == Method::Bye {
+                reply(&peer, from, &req, 200, "OK").await;
+                saw_bye = true;
+            }
+        }
+    }
+
+    token.cancel();
+    Ok(())
+}
+
+/// Consecutive reliable 183s arriving after CANCEL must be PRACKed in RSeq/CSeq
+/// order without blocking on earlier PRACKs' 200 OK.
+#[tokio::test]
+async fn test_dropped_invite_pracks_consecutive_rseqs_in_order_without_waiting_for_200(
+) -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let Uac {
+        dialog_layer,
+        mut option,
+        peer,
+    } = setup(&token).await?;
+    option.support_prack = true;
+    let wait = Duration::from_secs(2);
+    let (sender, mut states) = unbounded_channel();
+    let (_dialog, join) = dialog_layer.do_invite_async(option, sender)?;
+    let (inv, uac) = recv_request(&peer, Method::Invite, wait).await;
+    let invite_cseq = inv.cseq_header()?.seq()?;
+    let contact = format!("sip:bob@{}", peer.local_addr()?);
+
+    // Move dialog to Trying with a plain 100 Trying, then drop to trigger CANCEL.
+    let trying = response(&inv, 100, "Trying", &contact);
+    peer.send_to(trying.as_bytes(), uac).await?;
+    wait_for_state(&mut states, "Trying", wait, |s| {
+        matches!(s, DialogState::Trying(..))
+    })
+    .await;
+
+    join.abort();
+    let _ = join.await;
+    let (_cancel, _) = recv_request(&peer, Method::Cancel, wait).await;
+
+    // Send RSeq 1 and RSeq 2 back-to-back without replying 200 OK to either PRACK.
+    for rseq in [1u32, 2] {
+        let progress = response(&inv, 183, "Session Progress", &contact).replace(
+            "Content-Length: 0",
+            &format!("Require: 100rel\r\nRSeq: {rseq}\r\nContent-Length: 0"),
+        );
+        peer.send_to(progress.as_bytes(), uac).await?;
+    }
+
+    let (prack1, _) = recv_request(&peer, Method::PRack, wait).await;
+    let (prack2, _) = recv_request(&peer, Method::PRack, wait).await;
+    assert_eq!(prack1.rack_value(), Some((1, invite_cseq, Method::Invite)));
+    assert_eq!(prack2.rack_value(), Some((2, invite_cseq, Method::Invite)));
+    assert!(prack2.cseq_header()?.seq()? > prack1.cseq_header()?.seq()?);
+
+    token.cancel();
+    Ok(())
+}
