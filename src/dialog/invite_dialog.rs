@@ -445,9 +445,18 @@ impl InviteDialog {
                         }
                         let prack = if resp.header_contains_token("Require", "100rel") {
                             let guard = self.inner.outgoing.lock().await;
-                            self.inner
-                                .prepare_prack_request(&resp)?
-                                .map(|prack| (guard, prack))
+                            match self.inner.prepare_prack_request(&resp) {
+                                Ok(Some(prack)) => Some((guard, prack)),
+                                Ok(None) => None,
+                                Err(e) => {
+                                    warn!(
+                                        id = %self.id(),
+                                        error = %e,
+                                        "failed to prepare PRACK for reliable provisional"
+                                    );
+                                    None
+                                }
+                            }
                         } else {
                             None
                         };
@@ -457,7 +466,7 @@ impl InviteDialog {
                         self.inner.transition(DialogState::Early(self.id(), resp));
                         self.send_deferred_cancel();
                         if let Some((guard, prack)) = prack {
-                            let _ = self.inner.send_prack_request(prack, guard).await?;
+                            self.inner.spawn_prack_request(prack, guard).await;
                         }
                         continue;
                     }

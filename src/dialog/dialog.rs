@@ -786,12 +786,7 @@ impl DialogInner {
         Ok(())
     }
 
-    pub(super) async fn send_prack_request(
-        &self,
-        request: Request,
-        guard: AsyncMutexGuard<'_, ()>,
-    ) -> Result<Option<Response>> {
-        let mut send_guard = Some(guard);
+    async fn start_prack_transaction(&self, request: Request) -> Result<Transaction> {
         let method = request.method().to_owned();
         let key = TransactionKey::from_request(&request, TransactionRole::Client)?;
         // RFC 5626 flow affinity: reuse the reliable connection recorded for
@@ -815,6 +810,7 @@ impl DialogInner {
                     key=%tx.key,
                     "request sent done",
                 );
+                Ok(tx)
             }
             Err(e) => {
                 warn!(
@@ -825,10 +821,16 @@ impl DialogInner {
                     e
                 );
                 debug!(id = self.id.lock().to_string(), req = %tx.original, "request that failed to send");
-                return Err(e);
+                Err(e)
             }
         }
+    }
 
+    async fn drive_prack_transaction(
+        &self,
+        mut tx: Transaction,
+        mut send_guard: Option<AsyncMutexGuard<'_, ()>>,
+    ) -> Result<Option<Response>> {
         let mut auth = AuthRetry::new();
         while let Some(msg) = tx
             .receive_with_write_callback(|| drop(send_guard.take()))
@@ -839,34 +841,28 @@ impl DialogInner {
                 SipMessage::Response(resp) => match resp.status_code {
                     StatusCode::Trying => continue,
                     StatusCode::ProxyAuthenticationRequired | StatusCode::Unauthorized => {
-                        let id = self.id.lock().clone();
                         if !auth.should_answer(&resp) {
-                            debug!(
+                            warn!(
                                 id = self.id.lock().to_string(),
-                                "received {} response after auth sent", resp.status_code
+                                status = %resp.status_code,
+                                "PRACK received auth challenge after auth retry"
                             );
-                            self.transition(DialogState::Terminated(
-                                id,
-                                TerminatedReason::ProxyAuthRequired,
-                            ));
-                            break;
+                            return Ok(Some(resp));
                         }
                         if let Some(cred) = &self.credential {
-                            send_guard = Some(self.outgoing.lock().await);
+                            let guard = self.outgoing.lock().await;
                             let new_seq = self.increment_local_seq();
                             tx = handle_client_authenticate(new_seq, &tx, resp, cred).await?;
                             tx.send().await?;
+                            drop(guard);
                             continue;
                         } else {
-                            debug!(
+                            warn!(
                                 id = self.id.lock().to_string(),
-                                "received 407 response without auth option"
+                                status = %resp.status_code,
+                                "PRACK received auth challenge without credential"
                             );
-                            self.transition(DialogState::Terminated(
-                                id,
-                                TerminatedReason::ProxyAuthRequired,
-                            ));
-                            break;
+                            return Ok(Some(resp));
                         }
                     }
                     _ => {
@@ -877,6 +873,60 @@ impl DialogInner {
             }
         }
         Ok(None)
+    }
+
+    pub(super) async fn send_prack_request(
+        &self,
+        request: Request,
+        guard: AsyncMutexGuard<'_, ()>,
+    ) -> Result<Option<Response>> {
+        let tx = self.start_prack_transaction(request).await?;
+        self.drive_prack_transaction(tx, Some(guard)).await
+    }
+
+    /// Transmit a prepared PRACK while holding `outgoing` (preserving CSeq wire
+    /// order), then finish its client transaction in a background task so an
+    /// unanswered or failing PRACK never blocks or aborts the INVITE loop.
+    pub(super) async fn spawn_prack_request(
+        self: &Arc<Self>,
+        request: Request,
+        guard: AsyncMutexGuard<'_, ()>,
+    ) {
+        let key = match TransactionKey::from_request(&request, TransactionRole::Client) {
+            Ok(key) => key,
+            Err(e) => {
+                warn!(id = self.id.lock().to_string(), error = %e, "invalid PRACK transaction key");
+                drop(guard);
+                return;
+            }
+        };
+        if self.endpoint_inner.transactions.contains_key(&key) {
+            debug!(
+                id = self.id.lock().to_string(),
+                key = %key,
+                "PRACK transaction already in flight; skipping duplicate send"
+            );
+            drop(guard);
+            return;
+        }
+        let tx = match self.start_prack_transaction(request).await {
+            Ok(tx) => tx,
+            Err(_) => {
+                drop(guard);
+                return;
+            }
+        };
+        drop(guard);
+        let inner = Arc::clone(self);
+        crate::platform::spawn_detached(async move {
+            if let Err(e) = inner.drive_prack_transaction(tx, None).await {
+                warn!(
+                    id = inner.id.lock().to_string(),
+                    error = %e,
+                    "background PRACK transaction failed"
+                );
+            }
+        });
     }
 
     /// Update the dialog's remote target URI and optional Contact header.
@@ -1501,7 +1551,13 @@ impl DialogInner {
                             sender.send(resp.clone()).ok();
                         }
                         if method == Method::Invite {
-                            self.handle_provisional_response(&resp).await?;
+                            if let Err(e) = self.handle_provisional_response(&resp).await {
+                                warn!(
+                                    id = %self.id.lock(),
+                                    error = %e,
+                                    "failed to handle provisional response for in-dialog INVITE"
+                                );
+                            }
                         }
                         // RFC 3261 §12: a dialog moves from early to confirmed
                         // and never back. A 1xx to a mid-dialog request (re-INVITE,
