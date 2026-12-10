@@ -1367,12 +1367,16 @@ impl Transaction {
 
         if !is_client_invite_2xx_in_accepted && self.state == new_state {
             if let Some(last) = self.last_response.as_ref() {
-                // A reliable provisional (RFC 3262) with a new RSeq is a new
-                // response even when status and body repeat; the TU must
-                // see it to send the PRACK (RFC 3261 section 17.1.1.2).
+                // A reliable provisional (RFC 3262) with a new RSeq, or any
+                // provisional from a different To-tag (early dialog), is a new
+                // response even when status and body repeat; the TU must see
+                // it to update the early dialog / send PRACK (RFC 3261 §17.1.1.2).
+                let last_to_tag = last.to_header().ok().and_then(|h| h.tag().ok().flatten());
+                let resp_to_tag = resp.to_header().ok().and_then(|h| h.tag().ok().flatten());
                 if last.status_code == resp.status_code
                     && last.body == resp.body
                     && last.rseq_value() == resp.rseq_value()
+                    && last_to_tag == resp_to_tag
                 {
                     // ignore duplicate response
                     return None;

@@ -677,7 +677,15 @@ impl DialogInner {
     }
 
     pub fn update_remote_tag(&self, tag: &str) -> Result<()> {
-        self.id.lock().remote_tag = tag.to_string();
+        let changed = {
+            let mut id = self.id.lock();
+            let changed = id.remote_tag != tag;
+            id.remote_tag = tag.to_string();
+            changed
+        };
+        if changed {
+            self.clear_remote_reliable();
+        }
 
         if self.role == TransactionRole::Client {
             let mut to = self.to.lock();

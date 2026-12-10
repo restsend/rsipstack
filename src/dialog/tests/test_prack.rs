@@ -334,3 +334,111 @@ async fn client_dialog_prack_uses_record_route_from_provisional() -> crate::Resu
     token.cancel();
     Ok(())
 }
+
+/// If a carrier switches To-tag between provisionals (e.g. MRF ringback server
+/// -> terminating callee) and restarts RSeq at 1, the UAC must send a fresh
+/// PRACK for the new To-tag instead of replaying the old To-tag's cached PRACK.
+#[tokio::test]
+async fn client_dialog_pracks_new_to_tag_with_restarted_rseq() -> crate::Result<()> {
+    use crate::dialog::{dialog_layer::DialogLayer, invitation::InviteOption};
+    use crate::sip::prelude::HeadersExt;
+    use crate::transport::{udp::UdpConnection, TransportLayer};
+    use tokio::net::UdpSocket;
+    use tokio_util::sync::CancellationToken;
+
+    let token = CancellationToken::new();
+    let peer = UdpSocket::bind("127.0.0.1:0").await?;
+    let peer_addr = peer.local_addr()?;
+    let transport_layer = TransportLayer::new(token.child_token());
+    let udp = UdpConnection::create_connection(
+        "127.0.0.1:0".parse().unwrap(),
+        None,
+        Some(token.child_token()),
+    )
+    .await?;
+    let uac_addr = udp.get_addr().addr.clone();
+    transport_layer.add_transport(udp.into());
+    let endpoint = crate::EndpointBuilder::new()
+        .with_transport_layer(transport_layer)
+        .with_cancel_token(token.child_token())
+        .build();
+    let inner = endpoint.inner.clone();
+    tokio::spawn(async move { inner.serve().await });
+    let layer = DialogLayer::new(endpoint.inner.clone());
+    let option = InviteOption {
+        caller: crate::sip::Uri::try_from("sip:alice@example.com")?,
+        callee: crate::sip::Uri::try_from(format!("sip:bob@{peer_addr}").as_str())?,
+        contact: crate::sip::Uri::try_from(format!("sip:alice@{uac_addr}").as_str())?,
+        support_prack: true,
+        ..Default::default()
+    };
+    let (state_sender, _states) = unbounded_channel();
+    let invite = tokio::spawn(async move { layer.do_invite(option, state_sender).await });
+
+    async fn recv(sock: &UdpSocket, method: Method) -> (Request, std::net::SocketAddr) {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let (len, from) = timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("timeout waiting for {method}"))
+                .unwrap();
+            let text = std::str::from_utf8(&buf[..len]).unwrap();
+            if let Ok(SipMessage::Request(req)) = SipMessage::try_from(text) {
+                if req.method == method {
+                    return (req, from);
+                }
+            }
+        }
+    }
+
+    let (inv, uac) = recv(&peer, Method::Invite).await;
+    let to_base = inv
+        .to_header()?
+        .value()
+        .split(";tag=")
+        .next()
+        .unwrap()
+        .to_string();
+
+    for (tag, user) in [("mrf-tag", "mrf"), ("callee-tag", "callee")] {
+        let provisional = format!(
+            "SIP/2.0 183 Session Progress\r\n\
+             Via: {}\r\n\
+             From: {}\r\n\
+             To: {to_base};tag={tag}\r\n\
+             Call-ID: {}\r\n\
+             CSeq: {}\r\n\
+             Contact: <sip:{user}@{peer_addr}>\r\n\
+             Require: 100rel\r\n\
+             RSeq: 1\r\n\
+             Content-Length: 0\r\n\r\n",
+            inv.via_header()?.value(),
+            inv.from_header()?.value(),
+            inv.call_id_header()?.value(),
+            inv.cseq_header()?.value(),
+        );
+        peer.send_to(provisional.as_bytes(), uac).await?;
+
+        let (prack, from) = recv(&peer, Method::PRack).await;
+        assert_eq!(
+            prack.to_header()?.tag()?.as_ref().map(|t| t.value()),
+            Some(tag)
+        );
+        assert_eq!(prack.uri.to_string(), format!("sip:{user}@{peer_addr}"));
+        assert_eq!(prack.rack_value().map(|(r, _, _)| r), Some(1));
+
+        let prack_ok = format!(
+            "SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
+            prack.via_header()?.value(),
+            prack.from_header()?.value(),
+            prack.to_header()?.value(),
+            prack.call_id_header()?.value(),
+            prack.cseq_header()?.value(),
+        );
+        peer.send_to(prack_ok.as_bytes(), from).await?;
+    }
+
+    invite.abort();
+    token.cancel();
+    Ok(())
+}
