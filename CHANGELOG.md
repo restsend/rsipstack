@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.8.13
+
+- Reliable provisional responses (100rel): PRACK is sent in the background
+  without blocking or aborting the INVITE, 100rel state and provisional
+  dedup are reset on a To-tag change, and reliable provisionals are no
+  longer answered while a dropped INVITE is being cancelled.
+- Early dialogs learn the Record-Route set from provisional responses.
+- INVITE dialogs expose the remote CANCEL that terminated the dialog (and
+  its transport source) through `remote_termination_request()`, alongside
+  BYE (#266).
+- The initial 200 is queued and WaitAck published under the dialog state
+  lock, so a peer that ACKs as soon as it reads the 2xx can no longer reach
+  the INVITE transaction while the dialog still looks Early (#268).
+- The tokio and embassy backends can coexist under cargo feature
+  unification (#270).
+- embassy backend: SIP over TCP is dialed through the embassy connector
+  when `embassy_runtime` is active, and `do_invite_future()` returns the
+  INVITE as a future for runtimes that cannot produce a tokio JoinHandle.
+
 ## 0.8.12
 
 - Server INVITE dialogs tolerate in-dialog requests while parked in WaitAck:
