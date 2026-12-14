@@ -374,10 +374,15 @@ impl DialogInner {
                     status,
                     headers,
                     body,
+                    flushed,
                 })) => {
                     let response = self.make_response(&tx.original, status, headers, body);
                     let refresh = Self::accepts_target_refresh(&tx.original.method, &response);
-                    tx.respond(response).await?;
+                    let send_res = tx.respond(response).await;
+                    if let Some(flushed_tx) = flushed {
+                        let _ = flushed_tx.try_send(());
+                    }
+                    send_res?;
                     if refresh {
                         if let Some(target) = &target {
                             self.accept_target_refresh(cseq, target);

@@ -104,3 +104,36 @@ async fn test_refer_event_keeps_established_dialog_usable() -> crate::Result<()>
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn test_transaction_handle_reply_and_wait_waits_for_flush() -> crate::Result<()> {
+    use crate::dialog::dialog::{TransactionCommand, TransactionHandle};
+    use crate::sip::StatusCode;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (handle, mut rx) = TransactionHandle::new();
+    let flushed = Arc::new(AtomicBool::new(false));
+    let flushed_clone = flushed.clone();
+
+    let server_task = tokio::spawn(async move {
+        if let Some(TransactionCommand::Respond {
+            status, flushed, ..
+        }) = rx.recv().await
+        {
+            assert_eq!(status, StatusCode::Accepted);
+            tokio::task::yield_now().await;
+            flushed_clone.store(true, Ordering::SeqCst);
+            if let Some(flushed_tx) = flushed {
+                let _ = flushed_tx.try_send(());
+            }
+        }
+    });
+
+    handle.reply_and_wait(StatusCode::Accepted).await?;
+    assert!(
+        flushed.load(Ordering::SeqCst),
+        "reply_and_wait must not return until the transaction task flushes the response"
+    );
+    server_task.await.unwrap();
+    Ok(())
+}

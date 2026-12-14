@@ -38,6 +38,10 @@ pub enum TransactionCommand {
         status: StatusCode,
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
+        /// Notifies the caller once `tx.respond(...)` has flushed the response
+        /// onto the transport, preventing follow-up in-dialog requests (e.g.
+        /// REFER `NOTIFY`) from racing ahead of `202 Accepted` on the wire.
+        flushed: Option<crate::platform::BoundedSender<()>>,
     },
 }
 
@@ -77,8 +81,41 @@ impl TransactionHandle {
                 status,
                 headers,
                 body,
+                flushed: None,
             })
             .await
+    }
+
+    /// Send a status reply and wait until the server transaction has flushed
+    /// the response onto the transport. Use this before sending a follow-up
+    /// in-dialog request (e.g. `NOTIFY` after `REFER` `202 Accepted`) so the
+    /// follow-up cannot race ahead of the reply on the wire.
+    pub async fn reply_and_wait(
+        &self,
+        status: StatusCode,
+    ) -> core::result::Result<(), mpsc::error::SendError<TransactionCommand>> {
+        self.respond_and_wait(status, None, None).await
+    }
+
+    /// Send a response with optional headers/body and wait until the server
+    /// transaction has flushed it onto the transport.
+    pub async fn respond_and_wait(
+        &self,
+        status: StatusCode,
+        headers: Option<Vec<crate::sip::Header>>,
+        body: Option<Vec<u8>>,
+    ) -> core::result::Result<(), mpsc::error::SendError<TransactionCommand>> {
+        let (flushed_tx, mut flushed_rx) = mpsc::channel(1);
+        self.sender
+            .send(TransactionCommand::Respond {
+                status,
+                headers,
+                body,
+                flushed: Some(flushed_tx),
+            })
+            .await?;
+        let _ = flushed_rx.recv().await;
+        Ok(())
     }
 }
 
@@ -2336,12 +2373,17 @@ impl DialogInner {
                         status,
                         headers,
                         body,
+                        flushed,
                     } => {
                         let is_final = status.kind() != StatusCodeKind::Provisional;
                         let response = self.make_response(&tx.original, status, headers, body);
                         let accepts_refresh =
                             Self::accepts_target_refresh(&tx.original.method, &response);
-                        tx.respond(response).await?;
+                        let send_res = tx.respond(response).await;
+                        if let Some(flushed_tx) = flushed {
+                            let _ = flushed_tx.try_send(());
+                        }
+                        send_res?;
 
                         // Commit only once the accepting response was sent.
                         // An error (including a later 488 after reliable 183)
