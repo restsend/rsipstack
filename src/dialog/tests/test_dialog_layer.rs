@@ -489,6 +489,49 @@ async fn test_server_invite_dialog_with_tcp_transport() -> crate::Result<()> {
 }
 
 #[tokio::test]
+async fn test_server_invite_dialog_over_tcp_with_record_route_keeps_contact() -> crate::Result<()> {
+    // A proxy that takes the INVITE over TCP may have received it from the UAC
+    // over UDP. With a route set, in-dialog requests go to the first route and
+    // the remote target must stay the Contact as received (RFC 3261 12.1.1).
+    let endpoint = create_test_endpoint().await?;
+    let dialog_layer = DialogLayer::new(endpoint.inner.clone());
+
+    let tcp_addr = "127.0.0.1:5060".parse()?;
+    let tcp_listener = TcpListenerConnection::new(tcp_addr, None).await?;
+    let conn: crate::transport::SipConnection = tcp_listener.into();
+
+    let mut invite_req =
+        create_invite_request("alice-rr-tag", "", "call-id-tcp-rr", "z9hG4bKtcprr");
+    invite_req
+        .headers
+        .push(RecordRoute::new("<sip:proxy.example.com;transport=tcp;lr>").into());
+    let key = TransactionKey::from_request(&invite_req, TransactionRole::Server)?;
+    let tx = Transaction::new_server(key, invite_req.clone(), endpoint.inner.clone(), Some(conn));
+
+    let (state_sender, _state_receiver) = unbounded_channel();
+
+    let dialog = dialog_layer.get_or_create_server_invite(
+        &tx,
+        state_sender,
+        None,
+        Some(crate::sip::Uri::try_from("sip:bob@bob.example.com:5060")?),
+    )?;
+
+    assert_eq!(dialog.inner.route_set.lock().len(), 1);
+    let remote_uri = dialog.inner.remote_uri.lock();
+    assert!(
+        !remote_uri
+            .params
+            .iter()
+            .any(|p| matches!(p, Param::Transport(_))),
+        "remote target must keep the received Contact, got params: {:?}",
+        remote_uri.params
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_make_invite_request_with_tcp_transport() -> crate::Result<()> {
     let token = CancellationToken::new();
     let tl = TransportLayer::new(token.child_token());
