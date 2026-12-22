@@ -230,10 +230,13 @@ impl InviteDialog {
             if self.role() != TransactionRole::Client {
                 return Ok(());
             }
-            self.cancel().await
-        } else {
-            self.bye_with_headers(headers).await
+            self.cancel().await?;
+            // A 2xx may have confirmed the dialog before cancel() took the lock.
+            if !self.inner.is_confirmed() {
+                return Ok(());
+            }
         }
+        self.bye_with_headers(headers).await
     }
 
     /// Hang up and attach a SIP `Reason` header to the BYE.
