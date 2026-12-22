@@ -754,6 +754,50 @@ async fn early_update_preserves_invite_lifecycle_and_refreshes_target() {
 }
 
 #[tokio::test]
+async fn early_requests_get_a_response_in_both_roles() {
+    for role in [TransactionRole::Client, TransactionRole::Server] {
+        for method in [
+            Method::Info,
+            Method::Options,
+            Method::Refer,
+            Method::Message,
+            Method::Notify,
+        ] {
+            let mut fixture = Fixture::new(role).await;
+            *fixture.dialog.inner.state.lock() =
+                DialogState::Early(fixture.dialog.id(), Default::default());
+            let mut tx = fixture.transaction(method.clone(), 2);
+            let mut dialog = fixture.dialog.clone();
+            let handler = async { dialog.handle(&mut tx).await.unwrap() };
+            let application = async {
+                let (request, handle) = match fixture.states.recv().await.unwrap() {
+                    DialogState::Info(_, request, handle)
+                    | DialogState::Options(_, request, handle)
+                    | DialogState::Refer(_, request, handle)
+                    | DialogState::Message(_, request, handle)
+                    | DialogState::Notify(_, request, handle) => (request, handle),
+                    state => panic!("expected {method}, got {state}"),
+                };
+                assert_eq!(request.method, method);
+                handle.reply(StatusCode::OK).await.unwrap();
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::join!(handler, application);
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{method} got no response"));
+            assert!(matches!(fixture.dialog.state(), DialogState::Early(..)));
+            let TransportEvent::Incoming(SipMessage::Response(response), _, _) =
+                fixture.wire.try_recv().unwrap()
+            else {
+                panic!("expected a {method} response");
+            };
+            assert_eq!(response.status_code, StatusCode::OK);
+        }
+    }
+}
+
+#[tokio::test]
 async fn early_update_response_does_not_overwrite_racing_invite_state() {
     for confirmed in [false, true] {
         let mut fixture = Fixture::new(TransactionRole::Client).await;

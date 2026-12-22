@@ -1070,6 +1070,17 @@ impl InviteDialog {
                 }
             }
         }
+        // The peer may send these in an early dialog we started, too.
+        if matches!(self.state(), DialogState::Early(..)) {
+            match tx.original.method {
+                Method::Info => return self.handle_info(tx).await,
+                Method::Options => return self.handle_options(tx).await,
+                Method::Refer => return self.handle_refer(tx).await,
+                Method::Message => return self.handle_message(tx).await,
+                Method::Notify => return self.handle_notify(tx).await,
+                _ => {}
+            }
+        }
         Ok(())
     }
 
