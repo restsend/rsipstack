@@ -2282,6 +2282,15 @@ impl DialogInner {
         Ok(())
     }
 
+    /// Keep the initial ACK for a re-INVITE that is handled before the INVITE
+    /// transaction takes it.
+    pub(super) fn save_initial_ack(&self, ack: &Request) {
+        let state = self.state.lock();
+        if state.waiting_ack() {
+            self.remote_ack.lock().replace(ack.clone());
+        }
+    }
+
     /// Only the initial INVITE transaction can supply this ACK. Publish the
     /// answer before notifying observers, preserving the INVITE response.
     pub(super) fn confirm_initial_ack(&self, ack: Request) {

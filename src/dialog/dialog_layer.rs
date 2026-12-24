@@ -74,6 +74,12 @@ impl DialogLayerInner {
         tx.remote_cseq_admission = Some((Arc::downgrade(&dialog.inner), cseq, admission));
         true
     }
+
+    pub(crate) fn save_initial_ack(&self, id: &DialogId, ack: &crate::sip::Request) {
+        if let Some(Dialog::Invite(dialog)) = self.get_dialog(id) {
+            dialog.inner.save_initial_ack(ack);
+        }
+    }
 }
 
 pub type DialogLayerInnerRef = Arc<DialogLayerInner>;

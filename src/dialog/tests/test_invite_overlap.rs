@@ -1,6 +1,7 @@
 use super::test_dialog_states::create_invite_request;
 use crate::dialog::{
-    dialog::{DialogInner, DialogState, TransactionHandle},
+    dialog::{Dialog, DialogInner, DialogState, TransactionHandle},
+    dialog_layer::DialogLayer,
     invite_dialog::InviteDialog,
     DialogId,
 };
@@ -316,6 +317,49 @@ async fn server_final_response_allows_remote_retry_but_local_waits_for_ack() {
         drop(first); // cleanup after the reservation was already released
         f.assert_local_can_start();
     }
+}
+
+/// The endpoint takes the initial ACK and a re-INVITE behind it in order, but
+/// their handlers can run in either order. Here the re-INVITE's runs first.
+#[tokio::test]
+async fn reinvite_right_behind_the_initial_ack_is_accepted() {
+    let mut f = Fixture::new(TransactionRole::Server).await;
+    let id = f.dialog.id();
+    let endpoint = f.dialog.inner.endpoint_inner.clone();
+    let layer = DialogLayer::new(endpoint.clone());
+    let registered = Dialog::Invite(f.dialog.clone());
+    layer.inner.dialogs.insert(id.clone(), registered);
+    *f.dialog.inner.state.lock() = DialogState::WaitAck(id, Default::default());
+
+    let mut initial = f.transaction(Method::Invite, 1);
+    *initial.initial_dialog.lock() = Some(Arc::downgrade(&f.dialog.inner));
+    initial.reply(StatusCode::OK).await.unwrap();
+    let mut dialog = f.dialog.clone();
+    let mut handling_initial = Box::pin(dialog.handle(&mut initial));
+    assert!(handling_initial.as_mut().now_or_never().is_none());
+
+    let ack = request(Method::Ack, 1);
+    endpoint
+        .on_received_message(ack.clone().into(), f.conn.clone(), f.conn.get_addr())
+        .await
+        .unwrap();
+    let mut reinvite = f.transaction(Method::Invite, 2);
+    let mut dialog = f.dialog.clone();
+    let mut handling = Box::pin(dialog.handle(&mut reinvite));
+    assert!(
+        handling.as_mut().now_or_never().is_none(),
+        "re-INVITE was refused"
+    );
+
+    // The application sees the ACK's answer, one Confirmed, then the re-INVITE.
+    assert_eq!(f.dialog.last_remote_ack().unwrap().body, ack.body);
+    let confirmed = f.states.try_recv();
+    assert!(matches!(confirmed, Ok(DialogState::Confirmed(..))));
+    let updated = f.states.try_recv();
+    assert!(matches!(updated, Ok(DialogState::Updated(..))));
+    let initial_done = handling_initial.as_mut().now_or_never();
+    assert!(matches!(initial_done, Some(Ok(()))));
+    assert!(f.states.try_recv().is_err());
 }
 
 #[tokio::test]
