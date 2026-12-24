@@ -410,3 +410,150 @@ async fn test_info_answered_after_peer_bye_is_not_notified_as_confirmed() -> cra
     token.cancel();
     Ok(())
 }
+
+async fn recv_request_method(peer: &Peer, expected: Method) -> crate::sip::Request {
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let (len, _) =
+            tokio::time::timeout(Duration::from_secs(2), peer.socket.recv_from(&mut buf))
+                .await
+                .expect("timeout waiting for in-dialog request")
+                .unwrap();
+        let text = std::str::from_utf8(&buf[..len]).unwrap();
+        if let Ok(SipMessage::Request(req)) = SipMessage::try_from(text) {
+            if req.method == expected {
+                return req;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_peer_bye_aborts_in_flight_refer_and_stops_retransmits() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let (mut states, mut dialogs, peer) = setup(&token).await?;
+
+    // Establish the call: INVITE, 200, ACK.
+    peer.send_request(Method::Invite, 1, None).await;
+    let dialog = tokio::time::timeout(Duration::from_secs(2), dialogs.recv())
+        .await
+        .expect("timeout waiting for the server dialog")
+        .unwrap();
+    dialog.accept(None, None)?;
+    let ok = peer.recv_final(1).await;
+    let to_tag = ok.to_header()?.tag()?.expect("To tag").value().to_string();
+    peer.send_request(Method::Ack, 1, Some(&to_tag)).await;
+    while !matches!(next_state(&mut states).await, DialogState::Confirmed(..)) {}
+
+    // Launch an in-dialog REFER whose peer never replies.
+    let refer_dialog = dialog.clone();
+    let refer_task = tokio::spawn(async move {
+        refer_dialog
+            .refer("<sip:carol@example.com>", None, None)
+            .await
+    });
+
+    // Wait for the initial REFER on the wire, then leave it unanswered.
+    let _refer_req = recv_request_method(&peer, Method::Refer).await;
+
+    // Peer hangs up with BYE instead of replying to REFER.
+    peer.send_request(Method::Bye, 2, Some(&to_tag)).await;
+    assert_eq!(peer.recv_final(2).await.status_code, StatusCode::OK);
+    assert!(
+        matches!(next_state(&mut states).await, DialogState::Terminated(..)),
+        "the peer's BYE must terminate the dialog"
+    );
+
+    // The in-flight REFER future must abort immediately (not wait 32s for 408).
+    let refer_result = tokio::time::timeout(Duration::from_millis(500), refer_task)
+        .await
+        .expect("in-flight REFER must abort promptly on peer BYE")
+        .unwrap()?;
+    assert!(
+        refer_result.is_none(),
+        "aborted REFER should return Ok(None), got {refer_result:?}"
+    );
+
+    // Verify no Timer E REFER retransmissions leak after BYE 200 OK (past T1=500ms + 2*T1=1s).
+    let mut buf = vec![0u8; 4096];
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, peer.socket.recv_from(&mut buf)).await {
+            Ok(Ok((len, _))) => {
+                let text = std::str::from_utf8(&buf[..len]).unwrap();
+                if let Ok(SipMessage::Request(req)) = SipMessage::try_from(text) {
+                    panic!(
+                        "unexpected {} retransmission after BYE 200 OK: {text}",
+                        req.method
+                    );
+                }
+            }
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => break,
+        }
+    }
+
+    token.cancel();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_peer_bye_aborts_in_flight_reinvite_and_stops_retransmits() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let (mut states, mut dialogs, peer) = setup(&token).await?;
+
+    peer.send_request(Method::Invite, 1, None).await;
+    let dialog = tokio::time::timeout(Duration::from_secs(2), dialogs.recv())
+        .await
+        .expect("timeout waiting for the server dialog")
+        .unwrap();
+    dialog.accept(None, None)?;
+    let ok = peer.recv_final(1).await;
+    let to_tag = ok.to_header()?.tag()?.expect("To tag").value().to_string();
+    peer.send_request(Method::Ack, 1, Some(&to_tag)).await;
+    while !matches!(next_state(&mut states).await, DialogState::Confirmed(..)) {}
+
+    let reinvite_dialog = dialog.clone();
+    let reinvite_task = tokio::spawn(async move { reinvite_dialog.reinvite(None, None).await });
+
+    let _reinvite_req = recv_request_method(&peer, Method::Invite).await;
+
+    peer.send_request(Method::Bye, 2, Some(&to_tag)).await;
+    assert_eq!(peer.recv_final(2).await.status_code, StatusCode::OK);
+    assert!(matches!(
+        next_state(&mut states).await,
+        DialogState::Terminated(..)
+    ));
+
+    let reinvite_result = tokio::time::timeout(Duration::from_millis(500), reinvite_task)
+        .await
+        .expect("in-flight re-INVITE must abort promptly on peer BYE")
+        .unwrap()?;
+    assert!(
+        reinvite_result.is_none(),
+        "aborted re-INVITE should return Ok(None), got {reinvite_result:?}"
+    );
+
+    let mut buf = vec![0u8; 4096];
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, peer.socket.recv_from(&mut buf)).await {
+            Ok(Ok((len, _))) => {
+                let text = std::str::from_utf8(&buf[..len]).unwrap();
+                if let Ok(SipMessage::Request(req)) = SipMessage::try_from(text) {
+                    panic!(
+                        "unexpected {} retransmission after BYE 200 OK: {text}",
+                        req.method
+                    );
+                }
+            }
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => break,
+        }
+    }
+
+    token.cancel();
+    Ok(())
+}

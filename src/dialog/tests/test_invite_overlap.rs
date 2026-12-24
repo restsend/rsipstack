@@ -438,7 +438,9 @@ async fn non_invite_requests_and_bye_remain_available_while_invite_pending() {
     assert!(matches!(bye.as_mut().now_or_never(), Some(Ok(()))));
     assert!(dialog.inner.is_terminated());
     f.respond(&invite, StatusCode::NotAcceptableHere, vec![]);
-    assert!(matches!(sending.as_mut().now_or_never(), Some(Ok(Some(_)))));
+    // BYE already terminated the dialog and aborted the in-flight re-INVITE
+    // via `TransactionEvent::Terminate`, releasing the invite reservation.
+    assert!(matches!(sending.as_mut().now_or_never(), Some(Ok(None))));
     assert!(dialog.inner.is_terminated());
     assert!(matches!(
         dialog.reinvite(None, None).now_or_never(),

@@ -355,10 +355,27 @@ pub(super) struct RemoteTarget {
 /// * `initial_request` - The initial request that created this dialog
 pub(super) type RemoteTerminationRequest = (Request, Option<SipAddr>);
 
+struct ActiveClientTxGuard<'a> {
+    dialog: &'a DialogInner,
+    key: TransactionKey,
+}
+
+impl Drop for ActiveClientTxGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(txs) = self.dialog.active_client_txs.lock().as_mut() {
+            txs.retain(|(k, _)| k != &self.key);
+        }
+    }
+}
+
 pub struct DialogInner {
     pub(super) invite_usage: Arc<Mutex<InviteUsage>>,
     pub role: TransactionRole,
     pub cancel_token: CancellationToken,
+    /// Active abortable mid-dialog client transactions (`REFER`, `re-INVITE`,
+    /// `INFO`, `UPDATE`, `NOTIFY`, `OPTIONS`). Set to `None` once the dialog
+    /// terminates and dispatches `TransactionEvent::Terminate` to each entry.
+    pub(super) active_client_txs: Mutex<Option<Vec<(TransactionKey, TransactionEventSender)>>>,
     pub id: Mutex<DialogId>,
     pub state: Mutex<DialogState>,
 
@@ -579,6 +596,7 @@ impl DialogInner {
             invite_usage: Arc::new(Mutex::new(InviteUsage::default())),
             role,
             cancel_token: CancellationToken::new(),
+            active_client_txs: Mutex::new(Some(Vec::new())),
             id: Mutex::new(id.clone()),
             from,
             to: Mutex::new(to),
@@ -1399,6 +1417,25 @@ impl DialogInner {
         })
     }
 
+    fn register_active_client_tx(&self, tx: &Transaction) -> Option<ActiveClientTxGuard<'_>> {
+        let mut active = self.active_client_txs.lock();
+        let txs = active.as_mut()?;
+        txs.push((tx.key.clone(), tx.tu_sender.clone()));
+        Some(ActiveClientTxGuard {
+            dialog: self,
+            key: tx.key.clone(),
+        })
+    }
+
+    fn abort_active_client_txs(&self) {
+        let txs = self.active_client_txs.lock().take();
+        if let Some(txs) = txs {
+            for (key, tu_sender) in txs {
+                tu_sender.send(TransactionEvent::Terminate(key)).ok();
+            }
+        }
+    }
+
     async fn send_dialog_request(
         &self,
         request: Request,
@@ -1407,6 +1444,10 @@ impl DialogInner {
         reservation: Option<InviteReservation>,
     ) -> Result<Option<Response>> {
         let method = request.method().to_owned();
+        let abort_on_terminated = !matches!(method, Method::Bye | Method::Cancel | Method::Ack);
+        if abort_on_terminated && self.active_client_txs.lock().is_none() {
+            return Ok(None);
+        }
         let key = TransactionKey::from_request(&request, TransactionRole::Client)?;
         // RFC 5626 flow affinity: deliver in-dialog requests to the remote
         // UA over the same reliable connection the initial request used.
@@ -1417,6 +1458,14 @@ impl DialogInner {
             self.endpoint_inner.clone(),
             affinity_connection,
         );
+        let mut _active_tx_guard = if abort_on_terminated {
+            match self.register_active_client_tx(&tx) {
+                Some(guard) => Some(guard),
+                None => return Ok(None),
+            }
+        } else {
+            None
+        };
         tx.defer_success_ack = options.as_ref().is_some_and(|o| o.answer_handler.is_some());
         tx.force_success_ack = options.is_some() && !tx.defer_success_ack;
         tx.set_invite_reservation(reservation);
@@ -1642,13 +1691,23 @@ impl DialogInner {
                             break;
                         }
                         if let Some(cred) = &self.credential {
+                            if abort_on_terminated && self.active_client_txs.lock().is_none() {
+                                break;
+                            }
                             let new_seq = if method == Method::Cancel {
                                 tx.original.cseq_header()?.seq()?
                             } else {
                                 send_guard = Some(self.outgoing.lock().await);
                                 self.increment_local_seq()
                             };
+                            _active_tx_guard = None;
                             tx = handle_client_authenticate(new_seq, &tx, resp, cred).await?;
+                            if abort_on_terminated {
+                                match self.register_active_client_tx(&tx) {
+                                    Some(guard) => _active_tx_guard = Some(guard),
+                                    None => break,
+                                }
+                            }
                             tx.defer_success_ack =
                                 options.as_ref().is_some_and(|o| o.answer_handler.is_some());
                             tx.force_success_ack = options.is_some() && !tx.defer_success_ack;
@@ -1931,6 +1990,7 @@ impl DialogInner {
         if let Err(e) = self.send_request(Method::Bye, None, None).await {
             warn!(%id, error = %e, "BYE after missing ACK failed");
         }
+        self.abort_active_client_txs();
     }
 
     pub fn snapshot(&self) -> DialogSnapshot {
@@ -2033,6 +2093,7 @@ impl DialogInner {
             invite_usage: Arc::new(Mutex::new(InviteUsage::default())),
             role,
             cancel_token: CancellationToken::new(),
+            active_client_txs: Mutex::new(Some(Vec::new())),
 
             id: Mutex::new(snapshot.id.clone()),
             state: Mutex::new(DialogState::Confirmed(
@@ -2336,6 +2397,12 @@ impl DialogInner {
         }
         debug!(from = %old_state, to = %state, "transitioning state");
         if let DialogState::Terminated(id, reason) = &state {
+            // `end_session_without_ack` announces `Timeout` before queuing its
+            // own BYE behind already-queued mid-dialog requests on the ordered
+            // CSeq lane, then aborts active client transactions once that BYE finishes.
+            if !matches!(reason, TerminatedReason::Timeout) {
+                self.abort_active_client_txs();
+            }
             self.lifecycle.lock().emit(
                 id.clone(),
                 self.role,
