@@ -216,10 +216,13 @@ impl ClientInviteDialog {
         headers: Option<Vec<crate::sip::Header>>,
     ) -> Result<()> {
         if self.inner.can_cancel() {
-            self.cancel().await
-        } else {
-            self.bye_with_headers(headers).await
+            self.cancel().await?;
+            // A 2xx may have confirmed the dialog before cancel() took the lock.
+            if !self.inner.is_confirmed() {
+                return Ok(());
+            }
         }
+        self.bye_with_headers(headers).await
     }
 
     /// Hang up the call and attach a SIP `Reason` header when BYE is used.

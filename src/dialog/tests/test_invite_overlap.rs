@@ -13,7 +13,7 @@ use crate::transaction::{
 use crate::transport::{channel::ChannelConnection, SipAddr, SipConnection, TransportEvent};
 use crate::EndpointBuilder;
 use futures::FutureExt;
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc, Barrier};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 struct Fixture {
@@ -891,4 +891,35 @@ async fn early_update_registry_lookup_requires_the_learned_remote_tag() {
     layer.remove_dialog(&id);
     assert!(layer.is_empty());
     assert!(layer.get_dialog(&pending_id).is_none());
+}
+
+/// A 2xx can confirm the dialog while `hangup()` chooses between CANCEL and
+/// BYE. Whichever wins, one of them must go out.
+#[tokio::test]
+async fn hangup_racing_a_2xx_sends_cancel_or_bye() {
+    let mut fixture = Fixture::new(TransactionRole::Client).await;
+    let id = fixture.dialog.id();
+    let inner = fixture.dialog.inner.clone();
+    for round in 0..20_000 {
+        inner.cancel_requested.store(false, Ordering::SeqCst);
+        *inner.state.lock() = DialogState::Early(id.clone(), Default::default());
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                let mut state = inner.state.lock();
+                if !inner.cancel_requested.load(Ordering::SeqCst) {
+                    *state = DialogState::Confirmed(id.clone(), Default::default());
+                }
+            });
+            start.wait();
+            // Polling sends the request; dropping the future drops its transaction.
+            let _ = tokio::task::unconstrained(fixture.dialog.hangup()).now_or_never();
+        });
+        assert!(
+            fixture.wire.try_recv().is_ok(),
+            "round {round}: hangup() sent neither CANCEL nor BYE"
+        );
+        while fixture.wire.try_recv().is_ok() {}
+    }
 }
