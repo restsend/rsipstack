@@ -93,7 +93,7 @@ impl InviteDialog {
     ///
     /// When the INVITE or re-INVITE carried no offer, the offer goes in the
     /// 2xx and the answer comes back in the ACK body (RFC 3261 §13.2.1,
-    /// §14.2). The ACK is recorded when the INVITE transaction delivers it,
+    /// §14.2). The ACK is recorded once it has arrived,
     /// before the `Confirmed` state it causes is notified. Each such ACK
     /// replaces the previous one; a new re-INVITE does not clear it, so until
     /// its ACK arrives this still returns the previous one. `Confirmed` is
@@ -968,6 +968,14 @@ impl InviteDialog {
                 return Ok(());
             }
             return self.handle_update(tx).await;
+        }
+
+        // The initial ACK may be in, with its transaction yet to take it:
+        // confirm here instead of answering 491 below.
+        if tx.original.method == Method::Invite && self.inner.waiting_ack() {
+            if let Some(ack) = self.last_remote_ack() {
+                self.inner.confirm_initial_ack(ack);
+            }
         }
 
         if self.inner.is_confirmed() {

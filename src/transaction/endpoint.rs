@@ -405,6 +405,7 @@ impl EndpointInner {
                 TransactionKey::from_response(resp, super::key::TransactionRole::Client)?
             }
         };
+        let mut is_2xx_ack = false;
         match &msg {
             SipMessage::Request(req) => {
                 if key.is_legacy() && req.method != crate::sip::Method::Ack {
@@ -425,6 +426,7 @@ impl EndpointInner {
                         });
                     if let Some(accepted) = accepted {
                         key = accepted;
+                        is_2xx_ack = true;
                     } else if key.is_legacy() {
                         let candidate = self.legacy_ack_tags.with(|m| {
                             key.candidates(m).find_map(|(candidate, tag)| {
@@ -594,6 +596,16 @@ impl EndpointInner {
         if let Some(tu) = self.transactions.get(&key) {
             if let (Some(time), Some(receipts)) = (received_at, self.receipt_times.get(&key)) {
                 receipts.record(&msg, time);
+            }
+            // Save the initial ACK while requests are still in Endpoint order:
+            // a re-INVITE right behind it may be handled first.
+            if let (true, SipMessage::Request(ack)) = (is_2xx_ack, &msg) {
+                if let Ok(id) = DialogId::try_from((ack, super::key::TransactionRole::Server)) {
+                    let layers = self.dialog_layers.lock().clone();
+                    for layer in layers.iter().filter_map(Weak::upgrade) {
+                        layer.save_initial_ack(&id, ack);
+                    }
+                }
             }
             tu.send(TransactionEvent::Received(msg, Some(connection)))
                 .map_err(|e| Error::TransactionError(e.to_string(), key))?;
