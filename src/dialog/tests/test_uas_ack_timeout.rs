@@ -1005,7 +1005,7 @@ async fn test_acked_reinvite_sends_no_bye() -> crate::Result<()> {
     Ok(())
 }
 
-/// The deprecated `ClientInviteDialog` has its own re-INVITE handler: a UAC
+/// The deprecated `ClientInviteDialog` delegates to `InviteDialog`: a UAC
 /// dialog re-INVITEd by the callee must end the same way as `InviteDialog`.
 async fn legacy_client_dialog_reinvite(ack: bool) -> crate::Result<()> {
     use crate::dialog::{client_dialog::ClientInviteDialog, invitation::InviteOption};

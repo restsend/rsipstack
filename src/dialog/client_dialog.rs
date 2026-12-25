@@ -1,17 +1,12 @@
-use super::dialog::DialogInnerRef;
+use super::dialog::{DialogInnerRef, DialogState};
+use super::invite_dialog::InviteDialog;
 use super::DialogId;
-use crate::dialog::{
-    dialog::{DialogState, TerminatedReason, TransactionHandle},
-    subscription::ClientSubscriptionDialog,
-};
+use crate::dialog::subscription::ClientSubscriptionDialog;
 use crate::platform::CancellationToken;
 use crate::prelude::*;
-use crate::sip::prelude::HeadersExt;
 use crate::sip::Response;
 use crate::transaction::transaction::Transaction;
 use crate::Result;
-use core::sync::atomic::Ordering;
-use tracing::{debug, trace, warn};
 
 /// Client-side INVITE Dialog (UAC)
 ///
@@ -157,23 +152,9 @@ impl ClientInviteDialog {
     /// Once the BYE is handed to its transaction the dialog is `Terminated`,
     /// even when an error is returned (RFC 3261 §15.1.1).
     pub async fn bye_with_headers(&self, headers: Option<Vec<crate::sip::Header>>) -> Result<()> {
-        if !self.inner.is_confirmed() {
-            if !self.inner.is_terminated() {
-                warn!(
-                    dialog_id = %self.id(),
-                    state = %self.state(),
-                    "bye skipped: dialog not confirmed"
-                );
-                return Err(crate::Error::Error(format!(
-                    "dialog {} cannot send BYE in state {}",
-                    self.id(),
-                    self.state()
-                )));
-            }
-            return Ok(());
-        }
-
-        self.inner.send_bye(headers, TerminatedReason::UacBye).await
+        InviteDialog::from(self.clone())
+            .bye_with_headers(headers)
+            .await
     }
 
     /// Send a BYE request with a SIP `Reason` header.
@@ -215,14 +196,9 @@ impl ClientInviteDialog {
         &self,
         headers: Option<Vec<crate::sip::Header>>,
     ) -> Result<()> {
-        if self.inner.can_cancel() {
-            self.cancel().await?;
-            // A 2xx may have confirmed the dialog before cancel() took the lock.
-            if !self.inner.is_confirmed() {
-                return Ok(());
-            }
-        }
-        self.bye_with_headers(headers).await
+        InviteDialog::from(self.clone())
+            .hangup_with_headers(headers)
+            .await
     }
 
     /// Hang up the call and attach a SIP `Reason` header when BYE is used.
@@ -263,9 +239,7 @@ impl ClientInviteDialog {
     /// # }
     /// ```
     pub async fn cancel(&self) -> Result<()> {
-        super::invite_dialog::InviteDialog::from_inner(self.inner.clone())
-            .cancel()
-            .await
+        InviteDialog::from(self.clone()).cancel().await
     }
 
     /// Send a re-INVITE request to modify the session
@@ -301,16 +275,8 @@ impl ClientInviteDialog {
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
     ) -> Result<Option<crate::sip::Response>> {
-        if !self.inner.is_confirmed() {
-            return Ok(None);
-        }
-        debug!(
-            id = %self.id(),
-            body = ?body.as_deref().map(String::from_utf8_lossy),
-            "sending re-invite request"
-        );
-        self.inner
-            .send_request(crate::sip::Method::Invite, headers, body)
+        InviteDialog::from(self.clone())
+            .reinvite(headers, body)
             .await
     }
 
@@ -347,17 +313,7 @@ impl ClientInviteDialog {
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
     ) -> Result<Option<crate::sip::Response>> {
-        if !self.inner.is_confirmed() {
-            return Ok(None);
-        }
-        debug!(
-            id = %self.id(),
-            body = ?body.as_deref().map(String::from_utf8_lossy),
-            "sending update request"
-        );
-        self.inner
-            .send_request(crate::sip::Method::Update, headers, body)
-            .await
+        InviteDialog::from(self.clone()).update(headers, body).await
     }
 
     /// Send an INFO request for mid-dialog information
@@ -397,17 +353,7 @@ impl ClientInviteDialog {
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
     ) -> Result<Option<crate::sip::Response>> {
-        if !self.inner.is_confirmed() {
-            return Ok(None);
-        }
-        debug!(
-            id = %self.id(),
-            body = ?body.as_deref().map(String::from_utf8_lossy),
-            "sending info request"
-        );
-        self.inner
-            .send_request(crate::sip::Method::Info, headers, body)
-            .await
+        InviteDialog::from(self.clone()).info(headers, body).await
     }
 
     pub async fn options(
@@ -415,16 +361,7 @@ impl ClientInviteDialog {
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
     ) -> Result<Option<crate::sip::Response>> {
-        if !self.inner.is_confirmed() {
-            return Ok(None);
-        }
-        debug!(
-            id = %self.id(),
-            body = ?body.as_deref().map(String::from_utf8_lossy),
-            "sending option request"
-        );
-        self.inner
-            .send_request(crate::sip::Method::Options, headers, body)
+        self.request(crate::sip::Method::Options, headers, body)
             .await
     }
 
@@ -438,11 +375,9 @@ impl ClientInviteDialog {
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
     ) -> Result<Option<crate::sip::Response>> {
-        if !self.inner.is_confirmed() {
-            return Ok(None);
-        }
-        debug!(id = %self.id(), %method, "sending request");
-        self.inner.send_request(method, headers, body).await
+        InviteDialog::from(self.clone())
+            .request(method, headers, body)
+            .await
     }
 
     /// Send a NOTIFY request
@@ -470,9 +405,8 @@ impl ClientInviteDialog {
         headers: Option<Vec<crate::sip::Header>>,
         body: Option<Vec<u8>>,
     ) -> Result<Option<crate::sip::Response>> {
-        let mut headers = headers.unwrap_or_default();
-        headers.push(crate::sip::Header::ReferTo(refer_to.into()));
-        self.request(crate::sip::Method::Refer, Some(headers), body)
+        InviteDialog::from(self.clone())
+            .refer(refer_to, headers, body)
             .await
     }
 
@@ -490,15 +424,9 @@ impl ClientInviteDialog {
         status: crate::sip::StatusCode,
         sub_state: &str,
     ) -> Result<Option<crate::sip::Response>> {
-        let headers = vec![
-            crate::sip::Header::Event("refer".into()),
-            crate::sip::Header::SubscriptionState(sub_state.into()),
-            crate::sip::Header::ContentType("message/sipfrag".into()),
-        ];
-
-        let body = format!("SIP/2.0 {} {:?}", u16::from(status.clone()), status).into_bytes();
-
-        self.notify(Some(headers), Some(body)).await
+        InviteDialog::from(self.clone())
+            .notify_refer(status, sub_state)
+            .await
     }
 
     /// Convert this INVITE dialog to a subscription dialog
@@ -545,153 +473,13 @@ impl ClientInviteDialog {
     /// * `UPDATE` - Handles session updates
     /// * `INVITE` - Handles re-INVITE (when confirmed)
     pub async fn handle(&mut self, tx: &mut Transaction) -> Result<()> {
-        trace!(
-            id = %self.id(),
-            method = %tx.original.method,
-            state = %self.inner.state.lock(),
-            "handle request"
-        );
-
-        let cseq = tx.original.cseq_header()?.seq()?;
-        let remote_seq = self.inner.remote_seq.load(Ordering::Relaxed);
-        if remote_seq > 0 && cseq < remote_seq {
-            debug!(
-                id = %self.id(),
-                remote_seq = %remote_seq,
-                cseq = %cseq,
-                "received old request"
-            );
-            tx.reply(crate::sip::StatusCode::ServerInternalError)
-                .await?;
-            return Ok(());
-        }
-
-        self.inner
-            .remote_seq
-            .compare_exchange(remote_seq, cseq, Ordering::Relaxed, Ordering::Relaxed)
-            .ok();
-
-        if self.inner.is_confirmed() {
-            match tx.original.method {
-                crate::sip::Method::Invite => return self.handle_reinvite(tx).await,
-                crate::sip::Method::Bye => return self.handle_bye(tx).await,
-                crate::sip::Method::Info => return self.handle_info(tx).await,
-                crate::sip::Method::Options => return self.handle_options(tx).await,
-                crate::sip::Method::Update => return self.handle_update(tx).await,
-                crate::sip::Method::Refer => return self.handle_refer(tx).await,
-                crate::sip::Method::Message => return self.handle_message(tx).await,
-                crate::sip::Method::Notify => return self.handle_notify(tx).await,
-                _ => {
-                    debug!(id = %self.id(), method = ?tx.original.method, "invalid request method");
-                    tx.reply(crate::sip::StatusCode::MethodNotAllowed).await?;
-                    return Err(crate::Error::DialogError(
-                        "invalid request".to_string(),
-                        self.id(),
-                        crate::sip::StatusCode::MethodNotAllowed,
-                    ));
-                }
-            }
-        } else {
-            debug!(
-                id = %self.id(),
-                method = ?tx.original.method,
-                "received request not confirmed"
-            );
-        }
-        Ok(())
-    }
-
-    async fn handle_bye(&mut self, tx: &mut Transaction) -> Result<()> {
-        debug!(id = %self.id(), uri = %tx.original.uri, "received bye");
-        self.inner
-            .terminate_from_remote_bye(self.id(), TerminatedReason::UasBye, tx);
-        tx.reply(crate::sip::StatusCode::OK).await?;
-        Ok(())
-    }
-
-    async fn handle_info(&mut self, tx: &mut Transaction) -> Result<()> {
-        debug!(id = %self.id(), uri = %tx.original.uri, "received info");
-        let (handle, rx) = TransactionHandle::new();
-        self.inner
-            .transition(DialogState::Info(self.id(), tx.original.clone(), handle));
-        let result = self.inner.process_transaction_handle(tx, rx).await;
-        self.return_to_confirmed(tx);
-        result
-    }
-
-    /// Restore confirmation after the mid-dialog handlers that use this helper.
-    /// REFER is delivered as an event without leaving Confirmed and does not
-    /// need another confirmation event after its response.
-    fn return_to_confirmed(&self, tx: &Transaction) {
-        self.inner.transition(DialogState::Confirmed(
-            self.id(),
-            tx.last_response.clone().unwrap_or_default(),
-        ));
-    }
-
-    async fn handle_options(&mut self, tx: &mut Transaction) -> Result<()> {
-        debug!(id = %self.id(), uri = %tx.original.uri, "received options");
-        let (handle, rx) = TransactionHandle::new();
-        self.inner
-            .transition(DialogState::Options(self.id(), tx.original.clone(), handle));
-        self.inner.process_transaction_handle(tx, rx).await
-    }
-
-    async fn handle_update(&mut self, tx: &mut Transaction) -> Result<()> {
-        debug!(id = %self.id(), uri = %tx.original.uri, "received update");
-        let (handle, rx) = TransactionHandle::new();
-        self.inner
-            .transition(DialogState::Updated(self.id(), tx.original.clone(), handle));
-        let result = self.inner.process_transaction_handle(tx, rx).await;
-        self.return_to_confirmed(tx);
-        result
-    }
-
-    async fn handle_reinvite(&mut self, tx: &mut Transaction) -> Result<()> {
-        self.inner.process_reinvite(tx, false).await
-    }
-
-    async fn handle_refer(&mut self, tx: &mut Transaction) -> Result<()> {
-        debug!(id = %self.id(), uri = %tx.original.uri, "received refer");
-        let (handle, rx) = TransactionHandle::new();
-        self.inner
-            .transition(DialogState::Refer(self.id(), tx.original.clone(), handle));
-
-        // RFC 3515: the REFER was answered (usually 202) and the dialog must
-        // go back to Confirmed — the implicit subscription's NOTIFYs are
-        // in-dialog requests that need the confirmed dialog.
-        let result = self.inner.process_transaction_handle(tx, rx).await;
-        self.return_to_confirmed(tx);
-        result
-    }
-
-    async fn handle_message(&mut self, tx: &mut Transaction) -> Result<()> {
-        debug!(id = %self.id(), uri = %tx.original.uri, "received message");
-        let (handle, rx) = TransactionHandle::new();
-        self.inner
-            .transition(DialogState::Message(self.id(), tx.original.clone(), handle));
-
-        let result = self.inner.process_transaction_handle(tx, rx).await;
-        self.return_to_confirmed(tx);
-        result
-    }
-
-    async fn handle_notify(&mut self, tx: &mut Transaction) -> Result<()> {
-        debug!(id = %self.id(), uri = %tx.original.uri, "received notify");
-        let (handle, rx) = TransactionHandle::new();
-        self.inner
-            .transition(DialogState::Notify(self.id(), tx.original.clone(), handle));
-        let result = self.inner.process_transaction_handle(tx, rx).await;
-        self.return_to_confirmed(tx);
-        result
+        InviteDialog::from(self.clone()).handle(tx).await
     }
 
     pub async fn process_invite(
         &self,
         tx: &mut Transaction,
     ) -> Result<(DialogId, Option<Response>)> {
-        super::invite_dialog::InviteDialog::from_inner(self.inner.clone())
-            .process_invite(tx)
-            .await
+        InviteDialog::from(self.clone()).process_invite(tx).await
     }
 }

@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 const CALL_ID: &str = "info-waitack-test";
 const FROM_TAG: &str = "uac-tag";
 const OFFER: &str = "v=0\r\no=uas 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 4000 RTP/AVP 0\r\n";
+const ANSWER: &str = "v=0\r\no=uas 2 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 4002 RTP/AVP 0\r\n";
 const DTMF_BODY: &str = "Signal=5\r\nDuration=100\r\n";
 
 /// A raw UAC that controls every byte: in particular it can withhold the
@@ -344,8 +345,8 @@ async fn late_ack_after_waitack_service_confirms_dialog() -> crate::Result<()> {
     Ok(())
 }
 
-/// A re-INVITE that arrives while the initial 200 waits for its ACK is
-/// answered 491 on its own transaction (RFC 5407 sections 3.1.4 and 3.1.5).
+/// A re-INVITE that arrives while an offerless initial 200 (carrying our SDP
+/// offer) waits for its ACK is answered 491 (RFC 5407 section 3.1.5).
 /// The initial INVITE transaction still takes the ACK.
 #[tokio::test]
 async fn reinvite_during_waitack_is_answered_491() -> crate::Result<()> {
@@ -380,6 +381,95 @@ async fn reinvite_during_waitack_is_answered_491() -> crate::Result<()> {
     };
     assert_eq!(invite_response.cseq_header()?.seq()?, 1);
     assert_eq!(dialog.last_remote_ack().unwrap().cseq_header()?.seq()?, 1);
+
+    token.cancel();
+    Ok(())
+}
+
+/// When the initial INVITE carried an SDP offer and our 200 carried the answer,
+/// offer/answer is already complete (RFC 5407 section 3.1.4). A re-INVITE that
+/// overtakes a lost or delayed initial ACK is served normally without clearing
+/// WaitAck, and the late initial ACK still confirms the dialog once.
+#[tokio::test]
+async fn reinvite_during_waitack_with_completed_offer_is_accepted() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let (mut uas, peer) = setup(&token).await?;
+    peer.send_request(
+        Method::Invite,
+        1,
+        "z9hG4bK-invite-offer-1",
+        None,
+        Some("application/sdp"),
+        Some(OFFER),
+    )
+    .await;
+    let dialog = tokio::time::timeout(Duration::from_secs(2), uas.dialogs.recv())
+        .await
+        .expect("timeout waiting for server dialog")
+        .unwrap();
+    dialog.accept(
+        Some(vec![crate::sip::Header::ContentType(
+            "application/sdp".into(),
+        )]),
+        Some(ANSWER.as_bytes().to_vec()),
+    )?;
+    let ok = peer.recv_response(1, "INVITE").await;
+    let tag = ok
+        .to_header()?
+        .tag()?
+        .expect("2xx To tag")
+        .value()
+        .to_string();
+    assert!(dialog.state().waiting_ack());
+
+    // Withhold ACK(1) and send a re-INVITE right away.
+    peer.send_request(
+        Method::Invite,
+        2,
+        "z9hG4bK-reinvite-2",
+        Some(&tag),
+        Some("application/sdp"),
+        Some(OFFER),
+    )
+    .await;
+    let DialogState::Updated(_, req, handle) =
+        next_matching(&mut uas.states, |s| matches!(s, DialogState::Updated(..))).await
+    else {
+        panic!("expected re-INVITE Updated");
+    };
+    assert_eq!(req.method, Method::Invite);
+    handle
+        .respond(
+            crate::sip::StatusCode::OK,
+            Some(vec![crate::sip::Header::ContentType(
+                "application/sdp".into(),
+            )]),
+            Some(ANSWER.as_bytes().to_vec()),
+        )
+        .await?;
+    let reinvite_ok = peer.recv_final(2, Method::Invite).await;
+    assert_eq!(reinvite_ok.status_code, crate::sip::StatusCode::OK);
+
+    // ACK(2) completes the re-INVITE, leaving WaitAck and remote_ack intact for ACK(1).
+    peer.send_request(Method::Ack, 2, "z9hG4bK-ack-2", Some(&tag), None, None)
+        .await;
+    assert_eq!(next_completed(&mut uas).await, Method::Invite);
+    assert!(dialog.state().waiting_ack());
+    assert!(dialog.last_remote_ack().is_none());
+
+    // Late ACK(1) still confirms the dialog once with the initial 200 OK.
+    peer.send_request(Method::Ack, 1, "z9hG4bK-ack-1", Some(&tag), None, None)
+        .await;
+    let state = next_matching(&mut uas.states, |s| {
+        matches!(s, DialogState::Confirmed(..) | DialogState::Terminated(..))
+    })
+    .await;
+    let DialogState::Confirmed(_, invite_response) = state else {
+        panic!("the initial ACK must confirm the call, got {state}");
+    };
+    assert_eq!(invite_response.cseq_header()?.seq()?, 1);
+    assert_eq!(dialog.last_remote_ack().unwrap().cseq_header()?.seq()?, 1);
+    assert!(uas.states.try_recv().is_err());
 
     token.cancel();
     Ok(())

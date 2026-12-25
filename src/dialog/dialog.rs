@@ -2283,8 +2283,20 @@ impl DialogInner {
     }
 
     /// Keep the initial ACK for a re-INVITE that is handled before the INVITE
-    /// transaction takes it.
+    /// transaction takes it. Only records the ACK matching the initial INVITE's
+    /// CSeq so a re-INVITE's ACK during `WaitAck` cannot masquerade as it.
     pub(super) fn save_initial_ack(&self, ack: &Request) {
+        let ack_seq = ack.cseq_header().and_then(|c| c.seq()).ok();
+        let invite_seq = self
+            .initial_request
+            .lock()
+            .cseq_header()
+            .and_then(|c| c.seq())
+            .ok();
+        match (ack_seq, invite_seq) {
+            (Some(a), Some(i)) if a == i => {}
+            _ => return,
+        }
         let state = self.state.lock();
         if state.waiting_ack() {
             self.remote_ack.lock().replace(ack.clone());

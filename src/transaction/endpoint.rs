@@ -273,6 +273,14 @@ impl EndpointInner {
         layers.push(Arc::downgrade(layer));
     }
 
+    fn live_dialog_layers(&self) -> Vec<Arc<DialogLayerInner>> {
+        self.dialog_layers
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+
     pub async fn serve(self: &Arc<Self>) -> Result<()> {
         use crate::platform::select::Which3;
         let mut cancelled_f = core::pin::pin!(self.cancel_token.cancelled());
@@ -601,8 +609,7 @@ impl EndpointInner {
             // a re-INVITE right behind it may be handled first.
             if let (true, SipMessage::Request(ack)) = (is_2xx_ack, &msg) {
                 if let Ok(id) = DialogId::try_from((ack, super::key::TransactionRole::Server)) {
-                    let layers = self.dialog_layers.lock().clone();
-                    for layer in layers.iter().filter_map(Weak::upgrade) {
+                    for layer in self.live_dialog_layers() {
                         layer.save_initial_ack(&id, ack);
                     }
                 }
@@ -640,13 +647,7 @@ impl EndpointInner {
         if let Ok(id) = DialogId::try_from(&tx) {
             if !id.local_tag.is_empty() {
                 if let Ok(cseq) = tx.original.cseq_header().and_then(|header| header.seq()) {
-                    let layers: Vec<_> = self
-                        .dialog_layers
-                        .lock()
-                        .iter()
-                        .filter_map(Weak::upgrade)
-                        .collect();
-                    for layer in layers {
+                    for layer in self.live_dialog_layers() {
                         if layer.admit_invite_request(&id, cseq, &mut tx) {
                             break;
                         }

@@ -326,7 +326,14 @@ impl DialogInner {
             };
             if let SipMessage::Request(request) = message {
                 if request.method == Method::Ack {
-                    *self.remote_ack.lock() = Some(request.clone());
+                    if notify_confirmed {
+                        *self.remote_ack.lock() = Some(request.clone());
+                    } else {
+                        let state = self.state.lock();
+                        if !state.waiting_ack() {
+                            *self.remote_ack.lock() = Some(request.clone());
+                        }
+                    }
                     control.acknowledge(request);
                     if notify_confirmed {
                         let id = self.id.lock().clone();

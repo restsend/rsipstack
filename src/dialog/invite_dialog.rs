@@ -93,12 +93,12 @@ impl InviteDialog {
     ///
     /// When the INVITE or re-INVITE carried no offer, the offer goes in the
     /// 2xx and the answer comes back in the ACK body (RFC 3261 §13.2.1,
-    /// §14.2). The ACK is recorded once it has arrived,
-    /// before the `Confirmed` state it causes is notified. Each such ACK
-    /// replaces the previous one; a new re-INVITE does not clear it, so until
-    /// its ACK arrives this still returns the previous one. `Confirmed` is
-    /// also notified after other mid-dialog requests: match the ACK's CSeq
-    /// number against the INVITE it should acknowledge.
+    /// §14.2). The ACK is recorded once it has arrived, before the
+    /// `Confirmed` state it causes is notified. Each such ACK replaces the
+    /// previous one; a new re-INVITE does not clear it, so until its ACK
+    /// arrives this still returns the previous one. `Confirmed` is also
+    /// notified after each re-INVITE ACK: match the ACK's CSeq number against
+    /// the INVITE it should acknowledge.
     pub fn last_remote_ack(&self) -> Option<Request> {
         self.inner.remote_ack.lock().clone()
     }
@@ -931,10 +931,7 @@ impl InviteDialog {
         } else {
             match &tx.remote_cseq_admission {
                 Some((owner, seq, admission))
-                    if *seq == cseq
-                        && owner
-                            .upgrade()
-                            .is_some_and(|inner| Arc::ptr_eq(&inner, &self.inner)) =>
+                    if *seq == cseq && core::ptr::eq(owner.as_ptr(), Arc::as_ptr(&self.inner)) =>
                 {
                     *admission
                 }
@@ -955,144 +952,91 @@ impl InviteDialog {
             return Ok(());
         }
 
-        // RFC 3311: UPDATE is valid before the initial INVITE is accepted.
-        // Dispatch it without changing the INVITE lifecycle state.
-        if tx.original.method == Method::Update
-            && matches!(
-                self.state(),
-                DialogState::Early(..) | DialogState::WaitAck(..)
-            )
-        {
-            if DialogInner::parse_target_refresh_contact(&tx.original).is_err() {
-                tx.reply(StatusCode::BadRequest).await?;
-                return Ok(());
-            }
-            return self.handle_update(tx).await;
-        }
-
         // The initial ACK may be in, with its transaction yet to take it:
-        // confirm here instead of answering 491 below.
+        // confirm here so Confirmed precedes the re-INVITE's Updated event.
         if tx.original.method == Method::Invite && self.inner.waiting_ack() {
             if let Some(ack) = self.last_remote_ack() {
                 self.inner.confirm_initial_ack(ack);
             }
         }
 
-        if self.inner.is_confirmed() {
-            // Validate before the application can change its media state or
-            // accept the request. Receiving a Contact alone does not commit it.
-            if DialogInner::is_target_refresh(&tx.original.method)
-                && DialogInner::parse_target_refresh_contact(&tx.original).is_err()
-            {
-                tx.reply(StatusCode::BadRequest).await?;
-                return Ok(());
+        let state = self.state();
+        let active = matches!(
+            state,
+            DialogState::Early(..) | DialogState::WaitAck(..) | DialogState::Confirmed(..)
+        );
+
+        match tx.original.method {
+            // Mid-dialog non-INVITE requests valid in Early (RFC 3261/3311),
+            // WaitAck (dialog established on 2xx, RFC 3261 §12), and Confirmed.
+            // Delivered as events without altering the INVITE lifecycle state.
+            Method::Update if active => {
+                if DialogInner::parse_target_refresh_contact(&tx.original).is_err() {
+                    return tx.reply(StatusCode::BadRequest).await;
+                }
+                self.handle_request_event(tx, DialogState::Updated).await
             }
-            if !self.admit_incoming_invite(tx).await? {
-                return Ok(());
-            }
-            match tx.original.method {
-                Method::Cancel => {
-                    // UAS replies 200 to a CANCEL in confirmed state; UAC
-                    // treats it as invalid.
-                    if self.role() == TransactionRole::Server {
-                        debug!(
-                            id = %self.id(),
-                            method = %tx.original.method,
-                            uri = %tx.original.uri,
-                            "received cancel in confirmed state"
-                        );
-                        tx.reply(StatusCode::OK).await?;
+            Method::Info if active => self.handle_request_event(tx, DialogState::Info).await,
+            Method::Options if active => self.handle_request_event(tx, DialogState::Options).await,
+            Method::Refer if active => self.handle_request_event(tx, DialogState::Refer).await,
+            Method::Message if active => self.handle_request_event(tx, DialogState::Message).await,
+            Method::Notify if active => self.handle_request_event(tx, DialogState::Notify).await,
+
+            // Re-INVITE and overlapping INVITE admission.
+            Method::Invite => match &state {
+                DialogState::Terminated(..) => Ok(()),
+                DialogState::WaitAck(_, invite_2xx)
+                    if !invite_2xx.body.is_empty()
+                        && self.inner.initial_request.lock().body.is_empty() =>
+                {
+                    // RFC 5407 §3.1.5: if our initial 2xx carried an SDP offer
+                    // (offerless initial INVITE), the ACK owes the answer -> 491.
+                    tx.reply(StatusCode::RequestPending).await
+                }
+                DialogState::Confirmed(..) | DialogState::WaitAck(..) => {
+                    if DialogInner::parse_target_refresh_contact(&tx.original).is_err() {
+                        return tx.reply(StatusCode::BadRequest).await;
+                    }
+                    if !self.admit_incoming_invite(tx).await? {
                         return Ok(());
                     }
+                    // RFC 5407 §3.1.4: when offer/answer already finished in the
+                    // initial 2xx, serve WaitAck re-INVITE with notify_confirmed=false
+                    // so WaitAck (and its 64*T1 ACK timeout) stays intact.
+                    self.inner.process_reinvite(tx, state.is_confirmed()).await
                 }
-                Method::Ack => {
-                    if self.role() == TransactionRole::Server {
-                        debug!(
-                            id = %self.id(),
-                            method = %tx.original.method,
-                            uri = %tx.original.uri,
-                            "received ack in confirmed state"
-                        );
-                        return Err(crate::Error::DialogError(
-                            "invalid request in confirmed state".to_string(),
-                            self.id(),
-                            StatusCode::MethodNotAllowed,
-                        ));
-                    }
-                }
-                Method::Invite => return self.handle_reinvite(tx).await,
-                Method::Bye => return self.handle_bye(tx).await,
-                Method::PRack => return self.handle_prack(tx).await,
-                Method::Info => return self.handle_info(tx).await,
-                Method::Options => return self.handle_options(tx).await,
-                Method::Update => return self.handle_update(tx).await,
-                Method::Refer => return self.handle_refer(tx).await,
-                Method::Message => return self.handle_message(tx).await,
-                Method::Notify => return self.handle_notify(tx).await,
-                _ => {
-                    debug!(id = %self.id(), method = ?tx.original.method, "invalid request method");
-                    tx.reply(StatusCode::MethodNotAllowed).await?;
-                    return Err(crate::Error::DialogError(
-                        "invalid request".to_string(),
-                        self.id(),
-                        StatusCode::MethodNotAllowed,
-                    ));
-                }
-            }
-        }
+                // Pre-confirmed (Calling / Trying / Early): initial INVITE is still
+                // in progress, so another INVITE is rejected per RFC 3261 §14.2.
+                _ => self.reply_invite_overlap(tx, self.role()).await,
+            },
 
-        // Before a final response, keep the normal overlap admission (500
-        // with Retry-After). After the 200, reject a new INVITE on its own
-        // transaction even if the initial transaction is still sending it.
-        if !self.inner.waiting_ack() && !self.admit_incoming_invite(tx).await? {
-            return Ok(());
-        }
-        if self.role() == TransactionRole::Server {
-            match tx.original.method {
-                Method::Invite => return tx.reply(StatusCode::RequestPending).await,
-                Method::PRack => return self.handle_prack(tx).await,
-                Method::Ack => {
-                    self.inner.tu_sender.send(TransactionEvent::Received(
-                        tx.original.clone().into(),
-                        tx.connection.clone(),
-                    ))?;
-                    return Ok(());
-                }
-                // Accept BYE even in WaitAck state — remote may tear down call
-                // before ACK arrives (common with SIP proxies)
-                Method::Bye => return self.handle_bye(tx).await,
-                // WaitAck tolerance: per RFC 3261 Section 12 the dialog is
-                // ESTABLISHED when the 2xx is sent - the ACK only completes
-                // the INVITE transaction. A lost or delayed ACK (plain UDP
-                // loss, or a rolling-upgrade takeover race) must not
-                // blackhole in-dialog requests: silently ignoring INFO here
-                // left established dialogs unable to process DTMF/UPDATE
-                // forever, with the peer's Timer F expiring and no response
-                // sent at all. Serve them exactly as the Confirmed state
-                // does; a late ACK still transitions the dialog to
-                // Confirmed when it arrives.
-                Method::Info => return self.handle_info(tx).await,
-                Method::Options => return self.handle_options(tx).await,
-                Method::Refer => return self.handle_refer(tx).await,
-                Method::Message => return self.handle_message(tx).await,
-                Method::Notify => return self.handle_notify(tx).await,
-                _ => {
-                    return Ok(());
-                }
+            Method::Bye => self.handle_bye(tx).await,
+
+            Method::PRack if !state.is_terminated() => self.handle_prack(tx).await,
+
+            Method::Ack if self.role() == TransactionRole::Server && !state.is_confirmed() => {
+                self.inner.tu_sender.send(TransactionEvent::Received(
+                    tx.original.clone().into(),
+                    tx.connection.clone(),
+                ))?;
+                Ok(())
             }
-        }
-        // The peer may send these in an early dialog we started, too.
-        if matches!(self.state(), DialogState::Early(..)) {
-            match tx.original.method {
-                Method::Info => return self.handle_info(tx).await,
-                Method::Options => return self.handle_options(tx).await,
-                Method::Refer => return self.handle_refer(tx).await,
-                Method::Message => return self.handle_message(tx).await,
-                Method::Notify => return self.handle_notify(tx).await,
-                _ => {}
+
+            // Unsupported methods in Confirmed state get 405 Method Not Allowed.
+            _ if state.is_confirmed()
+                && !matches!(tx.original.method, Method::Cancel | Method::Ack) =>
+            {
+                debug!(id = %self.id(), method = ?tx.original.method, "invalid request method");
+                tx.reply(StatusCode::MethodNotAllowed).await?;
+                Err(crate::Error::DialogError(
+                    "invalid request".to_string(),
+                    self.id(),
+                    StatusCode::MethodNotAllowed,
+                ))
             }
+
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Apply RFC 3261 §14.2 before dispatching an INVITE to the application.
@@ -1103,6 +1047,15 @@ impl InviteDialog {
         let Err(pending_role) = tx.reserve_invite(&self.inner.invite_usage) else {
             return Ok(true);
         };
+        self.reply_invite_overlap(tx, pending_role).await?;
+        Ok(false)
+    }
+
+    async fn reply_invite_overlap(
+        &self,
+        tx: &mut Transaction,
+        pending_role: TransactionRole,
+    ) -> Result<()> {
         let (status, headers) = match pending_role {
             TransactionRole::Client => (StatusCode::RequestPending, None),
             TransactionRole::Server => {
@@ -1118,8 +1071,7 @@ impl InviteDialog {
         let response = self
             .inner
             .make_response(&tx.original, status, headers, None);
-        tx.respond(response).await?;
-        Ok(false)
+        tx.respond(response).await
     }
 
     async fn handle_bye(&mut self, tx: &mut Transaction) -> Result<()> {
@@ -1133,11 +1085,18 @@ impl InviteDialog {
         Ok(())
     }
 
-    async fn handle_info(&mut self, tx: &mut Transaction) -> Result<()> {
-        debug!(id = %self.id(), uri = %tx.original.uri, "received info");
+    /// Deliver a mid-dialog request to the application as a non-lifecycle
+    /// event and drive its response without altering the dialog's lifecycle
+    /// state (`Early`, `WaitAck`, `Confirmed`, or `Terminated`).
+    async fn handle_request_event(
+        &self,
+        tx: &mut Transaction,
+        event: fn(DialogId, Request, TransactionHandle) -> DialogState,
+    ) -> Result<()> {
+        debug!(id = %self.id(), method = %tx.original.method, uri = %tx.original.uri, "received request");
         let (handle, rx) = TransactionHandle::new();
         self.inner
-            .transition(DialogState::Info(self.id(), tx.original.clone(), handle));
+            .transition(event(self.id(), tx.original.clone(), handle));
         self.inner.process_transaction_handle(tx, rx).await
     }
 
@@ -1165,58 +1124,6 @@ impl InviteDialog {
 
         tx.reply(StatusCode::OK).await?;
         Ok(())
-    }
-
-    async fn handle_options(&mut self, tx: &mut Transaction) -> Result<()> {
-        debug!(id = %self.id(), uri = %tx.original.uri, "received options");
-        let (handle, rx) = TransactionHandle::new();
-        self.inner
-            .transition(DialogState::Options(self.id(), tx.original.clone(), handle));
-
-        self.inner.process_transaction_handle(tx, rx).await
-    }
-
-    async fn handle_update(&mut self, tx: &mut Transaction) -> Result<()> {
-        debug!(id = %self.id(), uri = %tx.original.uri, "received update");
-        let (handle, rx) = TransactionHandle::new();
-        self.inner
-            .transition(DialogState::Updated(self.id(), tx.original.clone(), handle));
-
-        // Updated is an application event, not a lifecycle transition. In
-        // particular, an UPDATE response must not confirm an early dialog or
-        // overwrite a concurrent INVITE response/termination.
-        self.inner.process_transaction_handle(tx, rx).await
-    }
-
-    async fn handle_refer(&mut self, tx: &mut Transaction) -> Result<()> {
-        debug!(id = %self.id(), uri = %tx.original.uri, "received refer");
-        let (handle, rx) = TransactionHandle::new();
-        self.inner
-            .transition(DialogState::Refer(self.id(), tx.original.clone(), handle));
-
-        self.inner.process_transaction_handle(tx, rx).await
-    }
-
-    async fn handle_message(&mut self, tx: &mut Transaction) -> Result<()> {
-        debug!(id = %self.id(), uri = %tx.original.uri, "received message");
-        let (handle, rx) = TransactionHandle::new();
-        self.inner
-            .transition(DialogState::Message(self.id(), tx.original.clone(), handle));
-
-        self.inner.process_transaction_handle(tx, rx).await
-    }
-
-    async fn handle_notify(&mut self, tx: &mut Transaction) -> Result<()> {
-        debug!(id = %self.id(), uri = %tx.original.uri, "received notify");
-        let (handle, rx) = TransactionHandle::new();
-        self.inner
-            .transition(DialogState::Notify(self.id(), tx.original.clone(), handle));
-
-        self.inner.process_transaction_handle(tx, rx).await
-    }
-
-    async fn handle_reinvite(&mut self, tx: &mut Transaction) -> Result<()> {
-        self.inner.process_reinvite(tx, true).await
     }
 
     async fn handle_invite(&mut self, tx: &mut Transaction) -> Result<()> {

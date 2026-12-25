@@ -363,6 +363,80 @@ async fn reinvite_right_behind_the_initial_ack_is_accepted() {
 }
 
 #[tokio::test]
+async fn terminated_dialog_ignores_mid_dialog_events_and_answers_late_bye() {
+    use crate::dialog::dialog::TerminatedReason;
+
+    for role in [TransactionRole::Client, TransactionRole::Server] {
+        let mut f = Fixture::new(role).await;
+        let id = f.dialog.id();
+        *f.dialog.inner.state.lock() = DialogState::Terminated(id, TerminatedReason::UacBye);
+
+        for (seq, method) in (2..).zip([
+            Method::Invite,
+            Method::Update,
+            Method::Info,
+            Method::Options,
+            Method::Refer,
+            Method::Message,
+            Method::Notify,
+        ]) {
+            let mut tx = f.transaction(method.clone(), seq);
+            f.dialog.clone().handle(&mut tx).await.unwrap();
+            assert!(
+                f.wire.try_recv().is_err(),
+                "{role:?} terminated dialog must not send a reply to {method}"
+            );
+            assert!(f.states.try_recv().is_err());
+        }
+
+        let mut bye = f.transaction(Method::Bye, 20);
+        f.dialog.clone().handle(&mut bye).await.unwrap();
+        let TransportEvent::Incoming(SipMessage::Response(resp), _, _) = f.wire.try_recv().unwrap()
+        else {
+            panic!("expected 200 OK for late BYE on {role:?}");
+        };
+        assert_eq!(resp.status_code, StatusCode::OK);
+        assert!(f.dialog.remote_termination_request().is_none());
+        assert!(f.states.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn legacy_client_dialog_handles_early_requests_without_confirming() {
+    use crate::dialog::client_dialog::ClientInviteDialog;
+
+    for method in [Method::Update, Method::Info, Method::Options] {
+        let mut f = Fixture::new(TransactionRole::Client).await;
+        *f.dialog.inner.state.lock() = DialogState::Early(f.dialog.id(), Default::default());
+        let mut legacy = ClientInviteDialog::try_from(f.dialog.clone()).unwrap();
+        let mut tx = f.transaction(method.clone(), 2);
+        let handler = async { legacy.handle(&mut tx).await.unwrap() };
+        let application = async {
+            let handle = match f.states.recv().await.unwrap() {
+                DialogState::Updated(_, _, h)
+                | DialogState::Info(_, _, h)
+                | DialogState::Options(_, _, h) => h,
+                other => panic!("expected {method} event, got {other}"),
+            };
+            handle.reply(StatusCode::OK).await.unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(handler, application);
+        })
+        .await
+        .unwrap();
+        assert!(matches!(legacy.state(), DialogState::Early(..)));
+        assert!(f.states.try_recv().is_err());
+        let TransportEvent::Incoming(SipMessage::Response(resp), _, _) = f.wire.try_recv().unwrap()
+        else {
+            panic!("expected response to {method}");
+        };
+        assert_eq!(resp.status_code, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
 async fn server_ack_timeout_releases_reservation() {
     for status in [StatusCode::OK, StatusCode::NotAcceptableHere] {
         let mut f = Fixture::new(TransactionRole::Server).await;
