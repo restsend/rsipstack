@@ -760,3 +760,97 @@ async fn test_non_invite_timer_f_after_provisional() -> Result<()> {
     }
     Ok(())
 }
+
+async fn invite_timeout(provisional: Option<crate::sip::StatusCode>) -> Result<()> {
+    use crate::sip::StatusCode;
+    use crate::transaction::{transaction::TransactionEvent, TransactionState, TransactionTimer};
+    use crate::transport::{channel::ChannelConnection, SipAddr};
+    use futures::FutureExt;
+
+    let endpoint = super::create_test_endpoint(None).await?;
+    let (_, incoming) = unbounded_channel();
+    let (outgoing, mut sent) = unbounded_channel();
+    let addr = SipAddr::from("127.0.0.1:5060".parse::<std::net::SocketAddr>()?);
+    let conn = ChannelConnection::create_connection(incoming, outgoing, addr, None).await?;
+    let request = make_reinvite_request()?;
+    let key = TransactionKey::from_request(&request, TransactionRole::Client)?;
+    let mut tx = Transaction::new_client(
+        key,
+        request,
+        endpoint.inner.clone(),
+        Some(conn.clone().into()),
+    );
+    let usage = Default::default();
+    tx.reserve_invite(&usage).unwrap();
+    tx.send().await?;
+    assert!(sent.try_recv().is_ok());
+
+    let timer = if let Some(status) = provisional {
+        let response = endpoint
+            .inner
+            .make_response(&tx.original, status.clone(), None);
+        tx.tu_sender
+            .send(TransactionEvent::Received(response.into(), None))
+            .unwrap();
+        let Some(Some(SipMessage::Response(response))) = tx.receive().now_or_never() else {
+            panic!("expected provisional response");
+        };
+        assert_eq!(response.status_code, status);
+        let expected = if status == StatusCode::Trying {
+            TransactionState::Trying
+        } else {
+            TransactionState::Proceeding
+        };
+        assert_eq!(tx.state, expected);
+        assert!(tx.timer_b.is_none());
+        let timer = endpoint.inner.timers.cancel(tx.timer_c.unwrap()).unwrap();
+        assert!(matches!(timer, TransactionTimer::TimerC(_)));
+        timer
+    } else {
+        assert_eq!(tx.state, TransactionState::Calling);
+        assert!(tx.timer_c.is_none());
+        let timer = endpoint.inner.timers.cancel(tx.timer_b.unwrap()).unwrap();
+        assert!(matches!(timer, TransactionTimer::TimerB(_)));
+        timer
+    };
+
+    let mut next = make_reinvite_request()?;
+    next.headers.unique_push(CSeq::new("3 INVITE").into());
+    next.headers
+        .unique_push(Via::new("SIP/2.0/TCP uac.example.com:5060;branch=z9hG4bK2").into());
+    let key = TransactionKey::from_request(&next, TransactionRole::Client)?;
+    let mut next = Transaction::new_client(key, next, endpoint.inner, Some(conn.into()));
+    assert_eq!(next.reserve_invite(&usage), Err(TransactionRole::Client));
+
+    tx.tu_sender.send(TransactionEvent::Timer(timer)).unwrap();
+    let Some(Some(SipMessage::Response(response))) = tx.receive().now_or_never() else {
+        panic!("expected 408 after INVITE timeout");
+    };
+    assert_eq!(response.status_code, StatusCode::RequestTimeout);
+    assert_eq!(tx.state, TransactionState::Terminated);
+
+    // The timeout must release the dialog reservation before tx is dropped.
+    next.reserve_invite(&usage).unwrap();
+    next.send().await?;
+    assert_eq!(next.state, TransactionState::Calling);
+    let Ok(TransportEvent::Incoming(SipMessage::Request(request), _, _)) = sent.try_recv() else {
+        panic!("expected another INVITE");
+    };
+    assert_eq!(request, next.original);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_invite_timeout_timer_b_without_response() -> Result<()> {
+    invite_timeout(None).await
+}
+
+#[tokio::test]
+async fn test_invite_timeout_timer_c_after_trying() -> Result<()> {
+    invite_timeout(Some(crate::sip::StatusCode::Trying)).await
+}
+
+#[tokio::test]
+async fn test_invite_timeout_timer_c_after_ringing() -> Result<()> {
+    invite_timeout(Some(crate::sip::StatusCode::Ringing)).await
+}
