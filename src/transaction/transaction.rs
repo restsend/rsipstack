@@ -1463,7 +1463,7 @@ impl Transaction {
     async fn on_timer(&mut self, timer: TransactionTimer) -> Result<()> {
         match self.state {
             TransactionState::Calling | TransactionState::Trying | TransactionState::Proceeding
-                if self.state != TransactionState::Proceeding
+                if self.state == TransactionState::Calling
                     || self.transaction_type == TransactionType::ClientNonInvite =>
             {
                 if matches!(
@@ -1546,8 +1546,10 @@ impl Transaction {
                     }
                 }
             }
-            TransactionState::Proceeding => {
-                // Non-INVITE Timer E/F is handled above, including Proceeding.
+            TransactionState::Trying | TransactionState::Proceeding
+                if self.transaction_type == TransactionType::ClientInvite =>
+            {
+                // Both 100 Trying and other provisional responses arm Timer C.
                 if matches!(timer, TransactionTimer::TimerC(_)) {
                     // Inform TU about timeout
                     let timeout_response = self.endpoint_inner.make_response(
