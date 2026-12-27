@@ -19,6 +19,7 @@ use crate::{
 };
 use alloc::sync::Weak;
 use async_trait::async_trait;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use tracing::{debug, info, trace, warn};
 
 pub trait MessageInspector: Send + Sync {
@@ -312,25 +313,45 @@ impl EndpointInner {
         // must fail without spawning a second reader on the same socket.
         self.transport_layer.serve_listens().await.ok();
 
-        while let Some(mut event) = transport_rx.recv().await {
-            if let Some(transport_inspector) = &self.transport_inspector {
-                match transport_inspector.handle(event).await {
-                    Some(e) => {
-                        event = e;
+        let mut waiting = FuturesUnordered::new();
+        loop {
+            // The waiting writes go on while the inspector runs, because it can
+            // itself write to a connection that one of them holds.
+            let event = {
+                let mut received = core::pin::pin!(async {
+                    let event = transport_rx.recv().await?;
+                    Some(match &self.transport_inspector {
+                        Some(transport_inspector) => transport_inspector.handle(event).await,
+                        None => Some(event),
+                    })
+                });
+                loop {
+                    if waiting.is_empty() {
+                        break received.await;
                     }
-                    None => {
-                        continue;
+                    match crate::platform::select2(waiting.next(), &mut received).await {
+                        crate::platform::Either::A(_) => {}
+                        crate::platform::Either::B(event) => break event,
                     }
                 }
-            }
+            };
+            let event = match event {
+                Some(Some(event)) => event,
+                Some(None) => continue,
+                None => break,
+            };
 
             match event {
                 TransportEvent::Incoming(msg, connection, from) => {
-                    match self.on_received_message(msg, connection, &from).await {
-                        Ok(()) => {}
-                        Err(e) => {
+                    let endpoint = &self;
+                    let mut handling = Box::pin(async move {
+                        if let Err(e) = endpoint.on_received_message(msg, connection, &from).await {
                             warn!(addr = %from, error = %e, "on_received_message error");
                         }
+                    });
+                    // This first poll makes every decision, in arrival order.
+                    if futures::poll!(handling.as_mut()).is_pending() {
+                        waiting.push(handling);
                     }
                 }
                 TransportEvent::New(t) => {
@@ -395,6 +416,8 @@ impl EndpointInner {
     }
 
     // receive message from transport layer
+    // The receive loop goes on with the next message at the first `.await` that
+    // waits, so only a destination lookup or a write may follow one.
     pub async fn on_received_message(
         self: &Arc<Self>,
         msg: SipMessage,
@@ -727,12 +750,12 @@ impl EndpointInner {
         } else {
             resp.into()
         };
+        self.cache_cancel_response(req, &resp, connection.is_reliable());
         let dest = if !connection.is_reliable() {
             self.get_destination_from_request(req).await
         } else {
             None
         };
-        self.cache_cancel_response(req, &resp, connection.is_reliable());
         connection.send(resp, dest.as_ref()).await
     }
 

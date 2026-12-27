@@ -14,6 +14,7 @@ mod test_endpoint;
 mod test_forked_2xx_ack;
 mod test_non_invite_retransmissions;
 mod test_provisional_responses;
+mod test_receive_loop_writes;
 mod test_server;
 mod test_server_cancel;
 mod test_server_invite_ack;
