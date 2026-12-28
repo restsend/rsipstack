@@ -22,6 +22,7 @@ use crate::{
         key::{TransactionKey, TransactionRole},
         make_uuid_v4,
         transaction::{Transaction, TransactionEvent, TransactionEventSender},
+        TransactionState,
     },
     transport::{SipAddr, SipConnection},
     Result,
@@ -1797,6 +1798,20 @@ impl DialogInner {
                 }
                 _ => break,
             }
+        }
+        // A BYE does not end a re-INVITE that crosses it. The peer still answers
+        // (RFC 3261 §15.1.2), and its final response needs our ACK (§17.1.1.2).
+        // One that was never sent has no timer, and nothing would end the task.
+        if method == Method::Invite
+            && !matches!(
+                tx.state,
+                TransactionState::Nothing | TransactionState::Terminated
+            )
+        {
+            tx.stop_retransmissions();
+            tx.defer_success_ack = false;
+            tx.force_success_ack = true;
+            crate::platform::spawn_detached(async move { while tx.receive().await.is_some() {} });
         }
         Ok(None)
     }
