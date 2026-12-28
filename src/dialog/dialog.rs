@@ -22,6 +22,7 @@ use crate::{
         key::{TransactionKey, TransactionRole},
         make_uuid_v4,
         transaction::{Transaction, TransactionEvent, TransactionEventSender},
+        TransactionState,
     },
     transport::{SipAddr, SipConnection},
     Result,
@@ -1444,7 +1445,11 @@ impl DialogInner {
         reservation: Option<InviteReservation>,
     ) -> Result<Option<Response>> {
         let method = request.method().to_owned();
-        let abort_on_terminated = !matches!(method, Method::Bye | Method::Cancel | Method::Ack);
+        let answer_in_ack = options.as_ref().is_some_and(|o| o.answer_handler.is_some());
+        // A re-INVITE without an offer keeps its answer handler until the final
+        // response: the ACK for a 2xx has to carry the answer (RFC 3261 §13.2.2.4).
+        let abort_on_terminated =
+            !answer_in_ack && !matches!(method, Method::Bye | Method::Cancel | Method::Ack);
         if abort_on_terminated && self.active_client_txs.lock().is_none() {
             return Ok(None);
         }
@@ -1466,7 +1471,7 @@ impl DialogInner {
         } else {
             None
         };
-        tx.defer_success_ack = options.as_ref().is_some_and(|o| o.answer_handler.is_some());
+        tx.defer_success_ack = answer_in_ack;
         tx.force_success_ack = options.is_some() && !tx.defer_success_ack;
         tx.set_invite_reservation(reservation);
 
@@ -1708,8 +1713,7 @@ impl DialogInner {
                                     None => break,
                                 }
                             }
-                            tx.defer_success_ack =
-                                options.as_ref().is_some_and(|o| o.answer_handler.is_some());
+                            tx.defer_success_ack = answer_in_ack;
                             tx.force_success_ack = options.is_some() && !tx.defer_success_ack;
                             self.reserve_invite(&tx)?;
                             tx.send().await?;
@@ -1797,6 +1801,28 @@ impl DialogInner {
                 }
                 _ => break,
             }
+        }
+        // A BYE does not end a re-INVITE that crosses it. The peer still answers
+        // (RFC 3261 §15.1.2), and its final response needs our ACK (§17.1.1.2).
+        // One that was never sent has no timer, and nothing would end the task.
+        if method == Method::Invite
+            && !matches!(
+                tx.state,
+                TransactionState::Nothing | TransactionState::Terminated
+            )
+        {
+            tx.stop_retransmissions();
+            tx.force_success_ack = true;
+            // Timers stop with the endpoint, so the task ends with it as well.
+            let shutdown = self.endpoint_inner.cancel_token.clone();
+            crate::platform::spawn_detached(async move {
+                let finished = async { while tx.receive().await.is_some() {} };
+                crate::platform::select2(
+                    core::pin::pin!(shutdown.cancelled()),
+                    core::pin::pin!(finished),
+                )
+                .await;
+            });
         }
         Ok(None)
     }

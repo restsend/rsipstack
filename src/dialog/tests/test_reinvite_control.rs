@@ -455,6 +455,47 @@ async fn local_bye_waits_for_deferred_ack() -> crate::Result<()> {
     Ok(())
 }
 
+/// The session has ended, but the ACK for a late offer still carries an answer.
+#[tokio::test]
+async fn offer_behind_our_bye_is_answered_in_the_ack() -> crate::Result<()> {
+    let token = CancellationToken::new();
+    let _guard = token.clone().drop_guard();
+    let (dialog, _states, peer) = establish(&token).await?;
+    let (offers, _received_offer) = mpsc::channel(1);
+    let (answers, receive_answer) = mpsc::channel(1);
+    answers.send(ANSWER.to_vec()).await.unwrap();
+    let handler = Arc::new(Answer {
+        offers,
+        answers: Mutex::new(receive_answer),
+    });
+    let request = dialog.prepare_reinvite(None, None)?;
+    let sender = dialog.clone();
+    let task = tokio::spawn(async move {
+        sender
+            .send_reinvite(
+                request,
+                ReinviteOptions {
+                    answer_handler: Some(handler),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    let (invite, address) = recv_request(&peer, Method::Invite).await;
+    let sender = dialog.clone();
+    let bye = tokio::spawn(async move { sender.bye().await });
+    let (request, _) = recv_request(&peer, Method::Bye).await;
+    reply(&peer, address, &request, 200, "OK").await;
+    bye.await.unwrap()?;
+    let success = success_with_offer(&invite, &format!("sip:peer@{}", peer.local_addr()?))?;
+    peer.send_to(success.to_string().as_bytes(), address)
+        .await?;
+    let (ack, _) = recv_request(&peer, Method::Ack).await;
+    assert_eq!(ack.body, ANSWER);
+    assert_eq!(task.await.unwrap()?.unwrap().status_code.code(), 200);
+    Ok(())
+}
+
 struct FailedAnswer {
     wait: bool,
 }

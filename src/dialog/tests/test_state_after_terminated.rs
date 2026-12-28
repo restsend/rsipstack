@@ -8,7 +8,7 @@ use crate::dialog::{
     invite_dialog::InviteDialog,
     server_dialog::ServerInviteDialog,
 };
-use crate::sip::{prelude::HeadersExt, Method, Response, SipMessage, StatusCode};
+use crate::sip::{prelude::HeadersExt, Header, Method, Response, SipMessage, StatusCode};
 use crate::transport::{udp::UdpConnection, TransportLayer};
 use crate::EndpointBuilder;
 use std::net::SocketAddr;
@@ -517,7 +517,7 @@ async fn test_peer_bye_aborts_in_flight_reinvite_and_stops_retransmits() -> crat
     let reinvite_dialog = dialog.clone();
     let reinvite_task = tokio::spawn(async move { reinvite_dialog.reinvite(None, None).await });
 
-    let _reinvite_req = recv_request_method(&peer, Method::Invite).await;
+    let reinvite = recv_request_method(&peer, Method::Invite).await;
 
     peer.send_request(Method::Bye, 2, Some(&to_tag)).await;
     assert_eq!(peer.recv_final(2).await.status_code, StatusCode::OK);
@@ -553,6 +553,25 @@ async fn test_peer_bye_aborts_in_flight_reinvite_and_stops_retransmits() -> crat
             Err(_) => break,
         }
     }
+
+    // The peer owes the re-INVITE a final response, and we owe that one an ACK.
+    let mut refusal = String::from("SIP/2.0 487 Request Terminated\r\n");
+    for header in reinvite.headers.iter().filter(|header| {
+        matches!(
+            header,
+            Header::Via(_) | Header::From(_) | Header::To(_) | Header::CallId(_) | Header::CSeq(_)
+        )
+    }) {
+        refusal.push_str(&format!("{header}\r\n"));
+    }
+    refusal.push_str("Content-Length: 0\r\n\r\n");
+    peer.socket.send_to(refusal.as_bytes(), peer.uas).await?;
+    let ack = recv_request_method(&peer, Method::Ack).await;
+    assert_eq!(
+        ack.cseq_header()?.seq()?,
+        reinvite.cseq_header()?.seq()?,
+        "the late 487 must be acknowledged"
+    );
 
     token.cancel();
     Ok(())
