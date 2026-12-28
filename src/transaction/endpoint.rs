@@ -133,7 +133,7 @@ pub struct EndpointInner {
     dialog_layers: Mutex<Vec<Weak<DialogLayerInner>>>,
     incoming_sender: TransactionSender,
     incoming_receiver: Mutex<Option<TransactionReceiver>>,
-    cancel_token: CancellationToken,
+    pub(crate) cancel_token: CancellationToken,
     #[allow(dead_code)]
     timer_interval: Duration,
     pub(super) message_inspector: Option<Box<dyn MessageInspector>>,
